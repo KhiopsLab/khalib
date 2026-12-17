@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import threading
@@ -13,6 +14,7 @@ from khiops.sklearn import KhiopsClassifier
 from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from scipy.optimize import LinearConstraint, minimize
 from scipy.sparse import coo_matrix, csr_matrix, dok_matrix, lil_matrix
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.datasets import make_classification
@@ -103,13 +105,29 @@ def test_score_apis_reject_missing_values(score_api):
 @pytest.mark.parametrize("dtype", [complex, np.complex64, np.complex128])
 @pytest.mark.parametrize("imaginary", [0, 1])
 @pytest.mark.parametrize("as_object", [False, True])
-@pytest.mark.parametrize("field", ["breakpoints", "freqs", "target_freqs", "classes"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "breakpoints",
+        "freqs",
+        "target_freqs",
+        "classes",
+        "score_means",
+        "score_ranges",
+        "score_lower_moments",
+        "score_upper_moments",
+    ],
+)
 def test_histogram_rejects_complex_fields(dtype, imaginary, as_object, field):
     kwargs = {
         "breakpoints": [0.0, 1.0],
         "freqs": [2],
         "target_freqs": [(1, 1)],
         "classes": [0, 1],
+        "score_means": [0.5],
+        "score_ranges": [(0.0, 1.0)],
+        "score_lower_moments": [(1, 0.5, 0.25)],
+        "score_upper_moments": [(1, 0.5, 0.25)],
     }
     values = np.array(kwargs[field], dtype=dtype)
     values.flat[0] += imaginary * 1j
@@ -340,6 +358,33 @@ def read_histogram_from_json_data(json_data):
         target_freqs=[tuple(cur_freqs) for cur_freqs in json_data["target_freqs"]],
         classes=json_data["classes"],
     )
+
+
+def assert_matches_reference(histogram, ref_histogram, x):
+    """Checks reference bins and score statistics recomputed from the scores."""
+    score_fields = dict.fromkeys(khalib_main._SCORE_STATS, [])
+    assert dataclasses.replace(histogram, **score_fields) == ref_histogram
+
+    # Recompute each bin's statistics, splitting the sides at the stored mean
+    x = np.asarray(x, dtype=float).reshape(-1)
+    bin_indexes = histogram.vfind(x)
+    for i, freq in enumerate(histogram.freqs):
+        mean = histogram.score_means[i]
+        scores = x[bin_indexes == i]
+        lower = mean - scores[scores <= mean]
+        upper = scores[scores > mean] - mean
+        expected = [0.0] * 9
+        if freq:
+            expected = [np.mean(scores), scores.min(), scores.max()]
+            for deviations in (lower, upper):
+                expected += [len(deviations), deviations.sum(), (deviations**2).sum()]
+        actual = [
+            mean,
+            *histogram.score_ranges[i],
+            *histogram.score_lower_moments[i],
+            *histogram.score_upper_moments[i],
+        ]
+        assert actual == pytest.approx(expected, rel=1e-9, abs=1e-12), f"bin {i}"
 
 
 def is_target_inverted(y_fixture):
@@ -638,7 +683,8 @@ class TestHistogram:
         assert histogram.target_freqs == [(1, 0), (0, 1)]
         np.testing.assert_array_equal(histogram.vfind(scores).reshape(-1), [0, 1])
         np.testing.assert_array_equal(
-            calibrate_binary(scores, histogram), [[1.0, 0.0], [0.0, 1.0]]
+            calibrate_binary(scores, histogram, linearize=False),
+            [[1.0, 0.0], [0.0, 1.0]],
         )
 
     def test_mixed_signed_unsigned_integer_lookup(self):
@@ -808,6 +854,106 @@ class TestHistogram:
                 target_freqs=[(1e308, 0), (0, 1e308)] if supervised else [],
                 classes=[0, 1] if supervised else [],
             )
+
+    @pytest.mark.parametrize(
+        ("changes", "message"),
+        [
+            pytest.param(
+                {"score_upper_moments": []},
+                r"all omitted; missing \['score_upper_moments'\]",
+                id="partial",
+            ),
+            pytest.param(
+                {"score_means": [0.2, 0.0]},
+                "`score_means` must have one entry per bin: 2 != 3",
+                id="length",
+            ),
+            pytest.param(
+                {"score_ranges": [(0.1,), (0.0, 0.0), (1.1, 1.3)]},
+                r"`score_ranges` at bin index 0 must be a \(min, max\) pair",
+                id="range-shape",
+            ),
+            pytest.param(
+                {"score_lower_moments": [(1, 0.1), (0, 0.0, 0.0), (1, 0.1, 0.01)]},
+                "`score_lower_moments` at bin index 0 must be an .* triple",
+                id="moment-shape",
+            ),
+            pytest.param(
+                {"score_means": [np.nan, 0.0, 1.2]},
+                "must be finite, but at bin index 0",
+                id="nan-mean",
+            ),
+            pytest.param(
+                {"score_ranges": [(0.1, 0.3), (0.0, 0.0), (1.1, np.inf)]},
+                "must be finite, but at bin index 2",
+                id="infinite-range",
+            ),
+            pytest.param(
+                {"score_lower_moments": [(1, np.nan, 0.01), (0, 0, 0), (1, 0.1, 0.01)]},
+                "deviation sums must not be NaN at bin index 0",
+                id="nan-deviation",
+            ),
+            pytest.param(
+                {"score_lower_moments": [(-1, 0.1, 0.01), (0, 0, 0), (1, 0.1, 0.01)]},
+                "must be nonnegative, but at bin index 0",
+                id="negative-count",
+            ),
+            pytest.param(
+                {"score_upper_moments": [(1, -0.1, 0.01), (0, 0, 0), (1, 0.1, 0.01)]},
+                "must be nonnegative, but at bin index 0",
+                id="negative-deviation",
+            ),
+            pytest.param(
+                {"score_upper_moments": [(2, 0.1, 0.01), (0, 0, 0), (1, 0.1, 0.01)]},
+                "at bin index 0 sum different from the bin frequency: 3 != 2",
+                id="count-mismatch",
+            ),
+            pytest.param(
+                {"score_means": [0.2, 0.5, 1.2]},
+                "must be zero at empty bin index 1",
+                id="nonzero-empty-bin",
+            ),
+            pytest.param(
+                {
+                    "score_lower_moments": [(0, 0, 0), (0, 0, 0), (1, 0.1, 0.01)],
+                    "score_upper_moments": [(2, 0.2, 0.02), (0, 0, 0), (1, 0.1, 0.01)],
+                },
+                "must have a positive count in nonempty bins, but at bin index 0",
+                id="zero-lower-count",
+            ),
+            pytest.param(
+                {"score_means": [0.4, 0.0, 1.2]},
+                r"at bin index 0 must lie within its score range: 0.4 is not in",
+                id="mean-outside-range",
+            ),
+            pytest.param(
+                {"score_ranges": [(0.1, 0.3), (0.0, 0.0), (0.25, 1.3)]},
+                "must be ordered across nonempty bins, but at bin index 2",
+                id="unordered-ranges",
+            ),
+        ],
+    )
+    def test_rejects_invalid_score_statistics(self, changes, message):
+        # Start from valid statistics with an empty middle bin
+        kwargs = {
+            "breakpoints": [0.0, 0.5, 1.0, 1.5],
+            "freqs": [2, 0, 2],
+            "score_means": [0.2, 0.0, 1.2],
+            "score_ranges": [(0.1, 0.3), (0.0, 0.0), (1.1, 1.3)],
+            "score_lower_moments": [(1, 0.1, 0.01), (0, 0, 0), (1, 0.1, 0.01)],
+            "score_upper_moments": [(1, 0.1, 0.01), (0, 0, 0), (1, 0.1, 0.01)],
+        }
+        Histogram(**kwargs)
+        with pytest.raises(ValueError, match=message):
+            Histogram(**(kwargs | changes))
+
+    def test_infinite_score_deviations_reject_linearization(self):
+        # Deviation sums beyond the float range remain valid statistics
+        scores = [-np.finfo(float).max, np.finfo(float).max]
+        histogram = Histogram.from_data_and_breakpoints(scores, scores, [0, 1])
+        assert histogram.score_lower_moments == [(1, np.finfo(float).max, np.inf)]
+        with pytest.raises(ValueError, match="exceed the floating-point range"):
+            calibrate_binary([0.0], histogram)
 
     def test_large_finite_total_frequency(self):
         histogram = Histogram(
@@ -1337,7 +1483,7 @@ class TestHistogram:
             # Compute the histogram with the test settings, check it against the
             # reference
             histogram = Histogram.from_data(y_scores, y=y, method=method)
-            assert histogram == ref_histogram, f"Fixture '{y_scores_fixture}'"
+            assert_matches_reference(histogram, ref_histogram, y_scores)
 
     @pytest.mark.parametrize(("method", "y_fixture", "use_y"), all_cases)
     def test_single_value_score(
@@ -1349,7 +1495,7 @@ class TestHistogram:
 
         # Compute the histogram with the test settings, check it against the reference
         histogram = Histogram.from_data(y_scores, y=y, method=method)
-        assert histogram == ref_histogram
+        assert_matches_reference(histogram, ref_histogram, y_scores)
 
     @pytest.mark.parametrize("method", ["khiops", "eq-freq", "eq-width"])
     @pytest.mark.parametrize("value", [-1.0e8, 1.0e8])
@@ -1431,7 +1577,7 @@ class TestHistogram:
 
         # Compute the histogram with the test settings, check it against the reference
         histogram = Histogram.from_data(y_scores, y=y, method=method)
-        assert histogram == ref_histogram
+        assert_matches_reference(histogram, ref_histogram, y_scores)
 
     @pytest.mark.parametrize(
         "value", [float("nan"), np.float32("nan"), np.float64("nan"), pd.NA, None]
@@ -1515,7 +1661,7 @@ class TestHistogram:
         assert histogram.freqs == [1, 1, 0]
         assert histogram.target_freqs == [(1, 0), (0, 1), (0, 0)]
         np.testing.assert_array_equal(
-            calibrate_binary(x, histogram, only_positive=True), [0, 1]
+            calibrate_binary(x, histogram, only_positive=True, linearize=False), [0, 1]
         )
 
     @pytest.mark.parametrize("y_scores_fixture", ["original", "constant"])
@@ -2297,6 +2443,94 @@ class TestKhalibClassifier:
         with pytest.raises(NotFittedError):
             check_is_fitted(calibrator)
 
+    @pytest.mark.parametrize(
+        ("params", "error", "message"),
+        [
+            pytest.param(
+                {"method": "linear"},
+                ValueError,
+                r"method must be in \['khiops-linear', 'khiops'\]",
+                id="unknown-method",
+            ),
+            pytest.param(
+                {"force_edges": "yes"},
+                TypeError,
+                "'force_edges' must be a boolean",
+                id="string-force-edges",
+            ),
+            pytest.param(
+                {"force_edges": 1},
+                TypeError,
+                "'force_edges' must be a boolean",
+                id="integer-force-edges",
+            ),
+        ],
+    )
+    def test_fit_rejects_invalid_calibration_options(self, params, error, message):
+        x = np.arange(60).reshape(-1, 1)
+        y = np.tile([0, 1], 30)
+        calibrator = KhalibClassifier(LogisticRegression(), **params)
+        with pytest.raises(error, match=message):
+            calibrator.fit(x, y)
+        with pytest.raises(NotFittedError):
+            check_is_fitted(calibrator)
+
+    @pytest.mark.parametrize("n_classes", [2, 3])
+    @pytest.mark.parametrize("force_edges", [False, True])
+    def test_linear_method_interpolates_fitted_curves(self, n_classes, force_edges):
+        # Fit a linear calibration on probability scores
+        rng = np.random.default_rng(7)
+        x = rng.normal(size=(600, 2))
+        y = np.argmax(x @ rng.normal(size=(2, n_classes)), axis=1)
+        estimator = LogisticRegression().fit(x, y)
+        calibrator = KhalibClassifier(estimator, force_edges=force_edges).fit(x, y)
+
+        # Check each class mapping against its curve and the edge constraints
+        scores = estimator.predict_proba(x)[:, -1 if n_classes == 2 else slice(None)]
+        scores = scores.reshape(len(x), -1)
+        assert len(calibrator.curves_) == len(calibrator.histograms_) == scores.shape[1]
+        expected = np.column_stack(
+            [
+                np.interp(scores[:, k], *calibrator.curves_[k])
+                for k in range(scores.shape[1])
+            ]
+        )
+        if n_classes == 2:
+            expected = np.column_stack((1 - expected[:, 0], expected[:, 0]))
+        else:
+            expected /= expected.sum(axis=1, keepdims=True)
+        np.testing.assert_allclose(calibrator.predict_proba(x), expected)
+        for nodes, node_probas in calibrator.curves_:
+            assert np.all(np.diff(nodes) > 0)
+            assert np.all((node_probas >= 0) & (node_probas <= 1))
+            if force_edges:
+                assert (nodes[0], nodes[-1]) == (0.0, 1.0)
+                assert (node_probas[0], node_probas[-1]) == (0.0, 1.0)
+
+    def test_khiops_method_has_no_curves(self):
+        x = np.arange(60).reshape(-1, 1)
+        y = np.tile([0, 1], 30)
+        estimator = LogisticRegression().fit(x, y)
+        calibrator = KhalibClassifier(estimator, method="khiops").fit(x, y)
+        assert calibrator.curves_ is None
+        scores = estimator.predict_proba(x)[:, 1]
+        np.testing.assert_array_equal(
+            calibrator.predict_proba(x),
+            calibrate_binary(scores, calibrator.histograms_[0], linearize=False),
+        )
+
+    def test_linear_method_defaults_to_forced_edges(self):
+        x = np.arange(60).reshape(-1, 1)
+        y = np.tile([0, 1], 30)
+        estimator = LogisticRegression().fit(x, y)
+        calibrator = KhalibClassifier(estimator).fit(x, y)
+        assert calibrator.force_edges is True
+        assert all(
+            (nodes[0], nodes[-1], node_probas[0], node_probas[-1])
+            == (0.0, 1.0, 0.0, 1.0)
+            for nodes, node_probas in calibrator.curves_
+        )
+
     def test_classifier_accepts_sparse_feature_matrices(self):
         x = np.arange(60).reshape(-1, 1)
         y = np.tile([0, 1, 2], 20)
@@ -2433,7 +2667,7 @@ class TestKhalibClassifier:
             cv=2,
             **({"n_iter": 1} if search_type is RandomizedSearchCV else {}),
         ).fit(x, y)
-        calibrator = KhalibClassifier(estimator).fit(x, y)
+        calibrator = KhalibClassifier(estimator, force_edges=probability).fit(x, y)
         probabilities = calibrator.predict_proba(x[:5])
         assert probabilities.shape == (5, n_classes)
         np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
@@ -2450,7 +2684,7 @@ class TestKhalibClassifier:
             cv=2,
             **({"n_iter": 1} if search_type is RandomizedSearchCV else {}),
         ).fit(x, y)
-        calibrator = KhalibClassifier(estimator).fit(x, y)
+        calibrator = KhalibClassifier(estimator, force_edges=False).fit(x, y)
         probabilities = calibrator.predict_proba(x[:5])
         estimator.best_estimator_.set_params(decision_function_shape="ovo")
         np.testing.assert_allclose(calibrator.predict_proba(x[:5]), probabilities)
@@ -2489,7 +2723,7 @@ class TestKhalibClassifier:
         for _ in range(pipeline_depth):
             estimator = make_pipeline(StandardScaler(), estimator)
         estimator.fit(x, y)
-        calibrator = KhalibClassifier(estimator).fit(x, y)
+        calibrator = KhalibClassifier(estimator, force_edges=probability).fit(x, y)
         probabilities = calibrator.predict_proba(x[:5])
         assert probabilities.shape == (5, n_classes)
         np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
@@ -2507,7 +2741,7 @@ class TestKhalibClassifier:
         for _ in range(pipeline_depth):
             estimator = make_pipeline(StandardScaler(), estimator)
         estimator.fit(x, y)
-        calibrator = KhalibClassifier(estimator).fit(x, y)
+        calibrator = KhalibClassifier(estimator, force_edges=False).fit(x, y)
         probabilities = calibrator.predict_proba(x[:5])
         classifier.set_params(decision_function_shape="ovo")
         np.testing.assert_allclose(calibrator.predict_proba(x[:5]), probabilities)
@@ -2562,6 +2796,7 @@ class TestKhalibClassifier:
         calibrator.fit(x, y)
         old_estimator = calibrator.fitted_estimator_
         old_histograms = calibrator.histograms_
+        old_curves = calibrator.curves_
         old_probas = calibrator.predict_proba(x)
         new_y = np.repeat(["a", "b", "c"], 20)
         calibrator.set_params(estimator=LogisticRegression().fit(x, new_y))
@@ -2580,6 +2815,7 @@ class TestKhalibClassifier:
         # Preserve the previous model's calibration and class mapping
         assert calibrator.fitted_estimator_ is old_estimator
         assert calibrator.histograms_ is old_histograms
+        assert calibrator.curves_ is old_curves
         np.testing.assert_allclose(calibrator.predict_proba(x), old_probas)
         np.testing.assert_array_equal(calibrator.classes_, [0, 1, 2])
 
@@ -2608,6 +2844,7 @@ class TestKhalibClassifier:
             calibrator.predict_proba(x)
         with pytest.raises(NotFittedError):
             _ = calibrator.classes_
+        assert not hasattr(calibrator, "curves_")
 
     @pytest.mark.parametrize("classes", [[10, 20], ["a", "b", "c"]])
     def test_predict_uses_calibrated_probabilities(self, classes):
@@ -2615,7 +2852,7 @@ class TestKhalibClassifier:
         x = np.arange(60).reshape(-1, 1)
         y = np.repeat(classes, 60 // len(classes))
         estimator = LogisticRegression().fit(x, y)
-        calibrator = KhalibClassifier(estimator).fit(x, y)
+        calibrator = KhalibClassifier(estimator, method="khiops").fit(x, y)
         np.testing.assert_array_equal(calibrator.classes_, estimator.classes_)
         assert calibrator.classes_ is not estimator.classes_
 
@@ -2646,7 +2883,14 @@ class TestKhalibClassifier:
         with pytest.raises(NotFittedError):
             _ = KhalibClassifier().classes_
 
-    def test_multiclass_zero_calibrated_probabilities_fall_back(self):
+    @pytest.mark.parametrize(
+        "curves",
+        [
+            pytest.param(None, id="staircase"),
+            pytest.param([(np.array([0.0]), np.array([0.0]))] * 3, id="linear"),
+        ],
+    )
+    def test_multiclass_zero_calibrated_probabilities_fall_back(self, curves):
         # Prepare a fitted estimator and zero-positive calibration bins
         x = np.array([[0.0], [1.0], [2.0]])
         y = np.array([0, 1, 2])
@@ -2658,13 +2902,21 @@ class TestKhalibClassifier:
             breakpoints=[0.0, 1.0], freqs=[1], target_freqs=[(1, 0)], classes=[0, 1]
         )
         calibrator.histograms_ = [histogram] * 3
+        calibrator.curves_ = curves
 
         # Check the warning and fallback probabilities
         with pytest.warns(UserWarning, match=r"samples \[0, 1\]"):
             probabilities = calibrator.predict_proba(x_test)
         np.testing.assert_allclose(probabilities, estimator.predict_proba(x_test))
 
-    def test_multiclass_zero_calibration_requires_predict_proba(self):
+    @pytest.mark.parametrize(
+        "curves",
+        [
+            pytest.param(None, id="staircase"),
+            pytest.param([(np.array([0.0]), np.array([0.0]))] * 3, id="linear"),
+        ],
+    )
+    def test_multiclass_zero_calibration_requires_predict_proba(self, curves):
         # Prepare a decision-only estimator and zero-positive calibration bins
         x = np.array([[-2.0], [-1.0], [0.0], [1.0], [2.0], [3.0]])
         y = np.array([0, 0, 1, 1, 2, 2])
@@ -2675,6 +2927,7 @@ class TestKhalibClassifier:
             breakpoints=[0.0, 1.0], freqs=[1], target_freqs=[(1, 0)], classes=[0, 1]
         )
         calibrator.histograms_ = [histogram] * 3
+        calibrator.curves_ = curves
 
         # Reject decision scores as fallback probabilities
         with pytest.raises(ValueError, match="does not provide predict_proba"):
@@ -2739,11 +2992,14 @@ class TestKhalibClassifier:
 
             # Fit the classifier and calibrator
             clf.fit(x_train, y_train)
-            cclf = KhalibClassifier(clf)
+            cclf = KhalibClassifier(clf, method="khiops")
             cclf.fit(x_calib, y_calib)
         else:
             cclf = KhalibClassifier(
-                clf, train_size=train_size, random_state=train_calib_split_state
+                clf,
+                train_size=train_size,
+                random_state=train_calib_split_state,
+                method="khiops",
             )
             cclf.fit(np.vstack([x_train, x_calib]), np.hstack([y_train, y_calib]))
         check_is_fitted(cclf)
@@ -2759,30 +3015,78 @@ class TestKhalibClassifier:
             assert ece == pytest.approx(expected_ece, rel=1e-2)
 
 
-class TestCalibrateBinary:
-    @pytest.mark.parametrize("only_positive", ["yes", 1, None])
-    def test_rejects_nonboolean_only_positive(self, only_positive):
-        histogram = Histogram(
-            breakpoints=[0.0, 1.0], freqs=[2], target_freqs=[(1, 1)], classes=[0, 1]
-        )
-        with pytest.raises(TypeError, match="'only_positive' must be a boolean"):
-            calibrate_binary([0.1, 0.9], histogram, only_positive=only_positive)
+def _sample_level_linear_fit(scores, histogram, force_edges):
+    """Fits linear calibration nodes with a dense per-sample interpolation basis."""
+    # Place the nodes at the bin score means and, if forced, at the edges
+    bin_indexes = histogram.vfind(scores)
+    targets = np.asarray(histogram.target_probas)[bin_indexes, 1]
+    _, inverse, counts = np.unique(bin_indexes, return_inverse=True, return_counts=True)
+    nodes = np.bincount(inverse, weights=scores) / counts
+    nodes = np.unique(np.r_[0.0, nodes, 1.0] if force_edges else nodes)
 
+    # Build the basis with flat tails and solve the constrained least squares
+    right = np.clip(np.searchsorted(nodes, scores, side="right"), 1, len(nodes) - 1)
+    left = right - 1
+    weights = np.clip((scores - nodes[left]) / (nodes[right] - nodes[left]), 0, 1)
+    basis = np.zeros((len(scores), len(nodes)))
+    np.add.at(basis, (np.arange(len(scores)), left), 1 - weights)
+    np.add.at(basis, (np.arange(len(scores)), right), weights)
+    bounds = [(0.0, 1.0)] * len(nodes)
+    if force_edges:
+        bounds[0], bounds[-1] = (0.0, 0.0), (1.0, 1.0)
+    result = minimize(
+        lambda q: np.mean((basis @ q - targets) ** 2),
+        np.full(len(nodes), targets.mean()),
+        method="SLSQP",
+        bounds=bounds,
+        constraints=[
+            LinearConstraint(basis.mean(axis=0), targets.mean(), targets.mean())
+        ],
+        options={"ftol": 1e-15, "maxiter": 1000},
+    )
+    assert result.success, result.message
+    return nodes, result.x
+
+
+class TestCalibrateBinary:
+    @pytest.mark.parametrize("parameter", ["only_positive", "linearize", "force_edges"])
+    @pytest.mark.parametrize("value", ["yes", 1, None])
+    def test_rejects_nonboolean_options(self, parameter, value):
+        histogram = Histogram.from_data_and_breakpoints([0.1, 0.9], [0.0, 1.0], [0, 1])
+        with pytest.raises(TypeError, match=f"'{parameter}' must be a boolean"):
+            calibrate_binary([0.1, 0.9], histogram, **{parameter: value})
+
+    @pytest.mark.parametrize("linearize", [False, True])
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("scores", [[], np.empty((0, 1))])
-    def test_empty_scores_return_empty_probabilities(self, only_positive, scores):
+    def test_empty_scores_return_empty_probabilities(
+        self, linearize, only_positive, scores
+    ):
+        histogram = Histogram.from_data_and_breakpoints([0.1, 0.9], [0.0, 1.0], [0, 1])
+        probabilities = calibrate_binary(
+            scores, histogram, only_positive=only_positive, linearize=linearize
+        )
+        assert probabilities.shape == ((0,) if only_positive else (0, 2))
+
+    @pytest.mark.parametrize("linearize", [False, True])
+    @pytest.mark.parametrize("only_positive", [False, True])
+    @pytest.mark.parametrize("classes", [[], [0, 1]])
+    def test_rejects_missing_target_statistics(self, linearize, only_positive, classes):
+        histogram = Histogram(breakpoints=[0.0, 1.0], freqs=[2], classes=classes)
+        with pytest.raises(ValueError, match="'histogram' must have target statistics"):
+            calibrate_binary(
+                [0.5], histogram, only_positive=only_positive, linearize=linearize
+            )
+
+    def test_linearize_rejects_missing_score_statistics(self):
         histogram = Histogram(
             breakpoints=[0.0, 1.0], freqs=[2], target_freqs=[(1, 1)], classes=[0, 1]
         )
-        probabilities = calibrate_binary(scores, histogram, only_positive=only_positive)
-        assert probabilities.shape == ((0,) if only_positive else (0, 2))
-
-    @pytest.mark.parametrize("only_positive", [False, True])
-    @pytest.mark.parametrize("classes", [[], [0, 1]])
-    def test_rejects_missing_target_statistics(self, only_positive, classes):
-        histogram = Histogram(breakpoints=[0.0, 1.0], freqs=[2], classes=classes)
-        with pytest.raises(ValueError, match="'histogram' must have target statistics"):
-            calibrate_binary([0.5], histogram, only_positive=only_positive)
+        with pytest.raises(ValueError, match="must have score statistics"):
+            calibrate_binary([0.5], histogram)
+        np.testing.assert_array_equal(
+            calibrate_binary([0.5], histogram, linearize=False), [[0.5, 0.5]]
+        )
 
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("scores", [[np.nan], [0.1, np.nan, 0.9], [[np.nan]]])
@@ -2795,19 +3099,22 @@ class TestCalibrateBinary:
         with pytest.raises(ValueError, match="'y_scores' must not contain NaN"):
             calibrate_binary(scores, histogram, only_positive=only_positive)
 
+    @pytest.mark.parametrize(
+        ("linearize", "name"), [(False, "values"), (True, "y_scores")]
+    )
     @pytest.mark.parametrize("value", [-np.inf, np.inf])
     @pytest.mark.parametrize("dtype", [float, object])
-    def test_rejects_infinite_scores(self, value, dtype):
+    def test_rejects_infinite_scores(self, linearize, name, value, dtype):
         histogram = Histogram.from_data_and_breakpoints(
             [0.1, 0.9], [0.0, 0.5, 1.0], [0, 1]
         )
         scores = np.array([0.1, value], dtype=dtype)
-        with pytest.raises(ValueError, match="'values' must not contain infinite"):
-            calibrate_binary(scores, histogram)
+        with pytest.raises(ValueError, match=f"'{name}' must not contain infinite"):
+            calibrate_binary(scores, histogram, linearize=linearize)
 
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("as_column", [False, True])
-    def test_rejects_scores_in_empty_bins(self, only_positive, as_column):
+    def test_staircase_rejects_scores_in_empty_bins(self, only_positive, as_column):
         # Mix populated bins with two empty bins, including repeated hits
         histogram = Histogram.from_data_and_breakpoints(
             [0.1, 0.9], [0.0, 0.2, 0.4, 0.6, 1.0], [0, 1]
@@ -2822,11 +3129,13 @@ class TestCalibrateBinary:
                 r"sample indices \[1, 2, 3\], bin indices \[1, 2, 1\]\."
             ),
         ):
-            calibrate_binary(scores, histogram, only_positive=only_positive)
+            calibrate_binary(
+                scores, histogram, only_positive=only_positive, linearize=False
+            )
 
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("dtype", [float, object])
-    def test_unused_empty_bins_allow_calibration(self, only_positive, dtype):
+    def test_staircase_allows_unused_empty_bins(self, only_positive, dtype):
         # Empty bins are harmless when no input score maps to them
         histogram = Histogram.from_data_and_breakpoints(
             [0.1, 0.9], [0.0, 0.2, 0.4, 0.6, 1.0], [0, 1]
@@ -2838,27 +3147,120 @@ class TestCalibrateBinary:
             else [[1.0, 0.0]] * 3 + [[0.0, 1.0]] * 3
         )
         np.testing.assert_array_equal(
-            calibrate_binary(scores, histogram, only_positive=only_positive), expected
+            calibrate_binary(
+                scores, histogram, only_positive=only_positive, linearize=False
+            ),
+            expected,
         )
 
+    @pytest.mark.parametrize("dtype", [float, object])
+    def test_linearize_interpolates_empty_bins_and_flat_tails(self, dtype):
+        # Nodes at the bin means 0.1 and 0.9 fit the bin probabilities exactly
+        histogram = Histogram.from_data_and_breakpoints(
+            [0.1, 0.9], [0.0, 0.2, 0.4, 0.6, 1.0], [0, 1]
+        )
+        scores = np.array([-0.5, 0.1, 0.3, 0.5, 0.9, 1.5], dtype=dtype)
+        probabilities = calibrate_binary(scores, histogram, force_edges=False)
+        np.testing.assert_allclose(
+            probabilities[:, 1], [0.0, 0.0, 0.25, 0.5, 1.0, 1.0], atol=1e-9
+        )
+        np.testing.assert_allclose(probabilities.sum(axis=1), 1)
+
+    @pytest.mark.parametrize(
+        ("force_edges", "expected"),
+        [
+            pytest.param(False, [0.5, 0.5, 0.5, 0.5], id="single-node"),
+            pytest.param(True, [0.0, 0.25, 0.5, 1.0], id="forced-edges"),
+        ],
+    )
+    def test_linearize_single_bin(self, force_edges, expected):
+        # Pinned edges leave a single free node whose value preserves the mean
+        histogram = Histogram.from_data_and_breakpoints([0.4, 0.6], [0.0, 1.0], [0, 1])
+        np.testing.assert_allclose(
+            calibrate_binary(
+                [0.0, 0.25, 0.5, 1.0],
+                histogram,
+                only_positive=True,
+                force_edges=force_edges,
+            ),
+            expected,
+            atol=1e-9,
+        )
+
+    def test_linearize_defaults_to_forced_edges(self):
+        histogram = Histogram.from_data_and_breakpoints([0.4, 0.6], [0.0, 1.0], [0, 1])
+        np.testing.assert_allclose(
+            calibrate_binary([0.0, 0.25, 0.5, 1.0], histogram, only_positive=True),
+            [0.0, 0.25, 0.5, 1.0],
+            atol=1e-9,
+        )
+
+    @pytest.mark.parametrize("method", ["khiops", "eq-freq", "eq-width"])
+    @pytest.mark.parametrize("force_edges", [False, True])
+    def test_linearize_matches_sample_level_fit(self, method, force_edges):
+        # Fit noisy beta-distributed scores with heavy ties
+        rng = np.random.default_rng(12345)
+        scores = np.round(rng.beta(2.0, 5.0, size=1000), 2)
+        y = (rng.uniform(size=scores.size) < scores).astype(int)
+        histogram = Histogram.from_data(scores, y, method=method)
+        probabilities = calibrate_binary(
+            scores, histogram, only_positive=True, force_edges=force_edges
+        )
+
+        # Match the optimum of a dense sample-level least-squares solution
+        node_scores, node_probas = _sample_level_linear_fit(
+            scores, histogram, force_edges
+        )
+        targets = calibrate_binary(
+            scores, histogram, only_positive=True, linearize=False
+        )
+        loss = np.mean((probabilities - targets) ** 2)
+        expected_loss = np.mean(
+            (np.interp(scores, node_scores, node_probas) - targets) ** 2
+        )
+        assert loss == pytest.approx(expected_loss, rel=1e-6, abs=1e-12)
+        assert probabilities.mean() == pytest.approx(y.mean(), rel=0, abs=1e-9)
+        assert np.all((probabilities >= 0) & (probabilities <= 1))
+        if force_edges:
+            np.testing.assert_allclose(
+                calibrate_binary(
+                    [0.0, 1.0], histogram, only_positive=True, force_edges=True
+                ),
+                [0.0, 1.0],
+                atol=0,
+            )
+
+    def test_force_edges_rejects_scores_outside_unit_interval(self):
+        histogram = Histogram.from_data_and_breakpoints(
+            [-1.0, 0.5], [-1.0, 0.0, 1.0], [0, 1]
+        )
+        with pytest.raises(ValueError, match=r"requires scores in \[0, 1\]"):
+            calibrate_binary([0.5], histogram, force_edges=True)
+
+    def test_force_edges_rejects_unreachable_positive_rate(self):
+        # Only the pinned edge nodes remain, reaching a mean of 1/3, not 2/3
+        histogram = Histogram.from_data_and_breakpoints(
+            [0.0, 0.0, 1.0], [0.0, 0.5, 1.0], [1, 1, 0]
+        )
+        with pytest.raises(ValueError, match="Cannot force the calibration edges"):
+            calibrate_binary([0.5], histogram, force_edges=True)
+
+    @pytest.mark.parametrize("linearize", [False, True])
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("as_list", [False, True])
     @pytest.mark.parametrize("dtype", [float, object])
-    def test_vector_inputs(self, only_positive, as_list, dtype):
+    def test_vector_inputs(self, linearize, only_positive, as_list, dtype):
         # Compare lists and single-column inputs with vector calibration
-        scores = np.array([0.1, 0.9])
-        histogram = Histogram(
-            breakpoints=[0.0, 0.5, 1.0],
-            freqs=[1, 1],
-            target_freqs=[(1, 0), (0, 1)],
-            classes=[0, 1],
+        scores = np.array([0.1, 0.3, 0.9])
+        histogram = Histogram.from_data_and_breakpoints(
+            [0.1, 0.2, 0.8, 0.9], [0.0, 0.5, 1.0], [0, 1, 0, 1]
         )
-        expected = calibrate_binary(scores, histogram, only_positive=only_positive)
+        options = {"only_positive": only_positive, "linearize": linearize}
+        expected = calibrate_binary(scores, histogram, **options)
         scores = scores.astype(dtype)
         scores = scores.tolist() if as_list else scores[:, np.newaxis]
         np.testing.assert_array_equal(
-            calibrate_binary(scores, histogram, only_positive=only_positive),
-            expected,
+            calibrate_binary(scores, histogram, **options), expected
         )
 
     @pytest.mark.parametrize("scores", [np.array(0.5), np.ones((2, 2))])
@@ -2877,6 +3279,157 @@ class TestReliabilityDiagram:
             pytest.fail("Input validation must precede plotting")
 
         monkeypatch.setattr(plt, "subplot_mosaic", unexpected_plot)
+
+    @pytest.fixture(name="diagram_histograms")
+    def fixture_diagram_histograms(self, monkeypatch):
+        scores = np.array([0.1, 0.2, 0.3, 0.7, 0.8, 0.9])
+        labels = np.array([0, 0, 1, 1, 1, 1])
+        supervised = Histogram.from_data_and_breakpoints(scores, [0, 0.5, 1], labels)
+        density = Histogram.from_data_and_breakpoints(scores, [0, 0.5, 1])
+        dirac = Histogram.from_data_and_breakpoints(scores, [0.09, 0.32, 0.68, 0.93])
+
+        def build_histogram(x, y=None, use_finest=False):
+            if y is not None:
+                return supervised
+            return dirac if use_finest and use_dirac else density
+
+        use_dirac = False
+
+        def select_dirac(value):
+            nonlocal use_dirac
+            use_dirac = value
+
+        monkeypatch.setattr(Histogram, "from_data", build_histogram)
+        return scores, labels, supervised, select_dirac
+
+    @pytest.mark.parametrize(
+        ("options", "expected_x", "force_edges", "expected_y"),
+        [
+            pytest.param({}, [0.0, 0.2, 0.8, 1.0], True, None, id="default-linear"),
+            pytest.param(
+                {"method": "khiops-linear", "force_edges": True},
+                [0.0, 0.2, 0.8, 1.0],
+                True,
+                None,
+                id="explicit-forced-edges",
+            ),
+            pytest.param(
+                {"force_edges": False},
+                [0.0, 0.2, 0.8, 1.0],
+                False,
+                None,
+                id="flat-tails",
+            ),
+            pytest.param(
+                {"method": "khiops"},
+                [0.0, 0.5, 0.5, 1.0],
+                None,
+                [1 / 3, 1 / 3, 1.0, 1.0],
+                id="staircase",
+            ),
+            pytest.param(
+                {"method": "khiops", "force_edges": False},
+                [0.0, 0.5, 0.5, 1.0],
+                None,
+                [1 / 3, 1 / 3, 1.0, 1.0],
+                id="staircase-ignores-force-edges",
+            ),
+        ],
+    )
+    def test_plots_selected_calibration_curve(
+        self, diagram_histograms, options, expected_x, force_edges, expected_y
+    ):
+        scores, labels, histogram, _ = diagram_histograms
+        figure, axes = build_reliability_diagram(scores, labels, **options)
+        try:
+            line = axes["reliability_diagram"].lines[0]
+            np.testing.assert_allclose(line.get_xdata(), expected_x)
+            if expected_y is None:
+                expected_y = calibrate_binary(
+                    expected_x, histogram, only_positive=True, force_edges=force_edges
+                )
+                if force_edges:
+                    assert expected_y[0] == pytest.approx(0.0)
+                    assert expected_y[-1] == pytest.approx(1.0)
+                else:
+                    assert expected_y[0] == pytest.approx(expected_y[1])
+                    assert expected_y[-1] == pytest.approx(expected_y[-2])
+            np.testing.assert_allclose(line.get_ydata(), expected_y)
+            assert len(axes["reliability_diagram"].collections) == 1
+            assert len(axes["score_distribution"].patches) == 2
+        finally:
+            plt.close(figure)
+
+    @pytest.mark.parametrize(
+        ("method", "force_edges"),
+        [
+            pytest.param("khiops-linear", True, id="linear-forced-edges"),
+            pytest.param("khiops-linear", False, id="linear-flat-tails"),
+            pytest.param("khiops", True, id="staircase"),
+        ],
+    )
+    def test_dirac_points_use_selected_calibration(
+        self, diagram_histograms, method, force_edges
+    ):
+        scores, labels, histogram, select_dirac = diagram_histograms
+        select_dirac(True)
+        figure, axes = build_reliability_diagram(
+            scores,
+            labels,
+            dirac_threshold=0.26,
+            method=method,
+            force_edges=force_edges,
+        )
+        try:
+            points = axes["reliability_diagram"].collections[0].get_offsets()
+            np.testing.assert_allclose(points[:, 0], [0.205, 0.805])
+            expected = calibrate_binary(
+                points[:, 0],
+                histogram,
+                only_positive=True,
+                linearize=method == "khiops-linear",
+                force_edges=force_edges,
+            )
+            np.testing.assert_allclose(points[:, 1], expected)
+            if method == "khiops-linear":
+                assert points[0, 1] != pytest.approx(1 / 3)
+            assert len(axes["score_distribution"].texts) == 2
+        finally:
+            plt.close(figure)
+
+    def test_constant_scores_plot_single_linear_calibration_point(self):
+        figure, axes = build_reliability_diagram([0.5, 0.5], [0, 1])
+        try:
+            points = axes["reliability_diagram"].collections[0].get_offsets()
+            np.testing.assert_allclose(points, [[0.5, 0.5]], atol=1e-6)
+        finally:
+            plt.close(figure)
+
+    @pytest.mark.parametrize("method", ["invalid", None, 1, ["khiops"]])
+    @pytest.mark.usefixtures("forbid_plotting")
+    def test_rejects_invalid_method(self, method):
+        with pytest.raises(ValueError, match="method must be in"):
+            build_reliability_diagram([0.1, 0.9], [0, 1], method=method)
+
+    @pytest.mark.parametrize("force_edges", [None, 1, "True"])
+    @pytest.mark.usefixtures("forbid_plotting")
+    def test_rejects_non_boolean_force_edges(self, force_edges):
+        with pytest.raises(TypeError, match="'force_edges' must be a boolean"):
+            build_reliability_diagram([0.1, 0.9], [0, 1], force_edges=force_edges)
+
+    def test_closes_figure_when_linear_fit_fails(self, monkeypatch, diagram_histograms):
+        scores, labels, _, _ = diagram_histograms
+        previous_figures = set(plt.get_fignums())
+        error = RuntimeError("Linear fit failed")
+
+        def fail_fit(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(khalib_main, "_fit_linear_curve", fail_fit)
+        with pytest.raises(RuntimeError, match="Linear fit failed") as exc:
+            build_reliability_diagram(scores, labels)
+        assert exc.value is error
+        assert set(plt.get_fignums()) == previous_figures
 
     @pytest.mark.parametrize("failure_call", [1, 2, 3])
     def test_closes_figure_when_histogram_construction_fails(
@@ -3083,7 +3636,9 @@ class TestDiracHeuristic:
             [0] * 200 + [1] * 50 + [0] * 125 + [1] * 125 + [0] * 50 + [1] * 450
         )
         hist = Histogram.from_data(y_scores, y=y)
-        y_scores_calib = calibrate_binary(y_scores, hist, only_positive=True)
+        y_scores_calib = calibrate_binary(
+            y_scores, hist, only_positive=True, linearize=False
+        )
         uhist = Histogram.from_data(y_scores_calib, use_finest=True)
         assert compute_dirac_indexes(uhist, 1e-06) == [True, False, True, False, True]
 
