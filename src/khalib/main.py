@@ -678,8 +678,8 @@ class Histogram:
             - For "eq-freq" or "eq-width": a maximum of 10 bins.
         use_finest : bool, default=False
             *Unsupervised 'khiops' histogram only*: If ``True``, builds the finest
-            histogram instead of the most interpretable one. If no histogram has an
-            information rate of 100, uses the last histogram.
+            histogram instead of the most interpretable one. If the Khiops report
+            does not provide an interpretable histogram number, uses the last one.
 
         Returns
         -------
@@ -828,12 +828,17 @@ class Histogram:
             else:
                 if use_finest:
                     histogram_index = -1
-                elif 100 in score_stats.modl_histograms.information_rates:
-                    histogram_index = (
-                        score_stats.modl_histograms.information_rates.index(100)
-                    )
                 else:
-                    histogram_index = -1
+                    interpretable_histogram_number = getattr(
+                        score_stats.modl_histograms,
+                        "interpretable_histogram_number",
+                        None,
+                    )
+                    histogram_index = (
+                        interpretable_histogram_number - 1
+                        if interpretable_histogram_number is not None
+                        else -1
+                    )
                 breakpoints = score_stats.modl_histograms.histograms[
                     histogram_index
                 ].bounds
@@ -2272,7 +2277,7 @@ def build_reliability_diagram(
         fig.suptitle("Reliability Diagram")
 
         # Build an unsupervised histogram and identify Dirac masses
-        uhist_y_scores = Histogram.from_data(y_scores, use_finest=True)
+        uhist_y_scores = Histogram.from_data(y_scores, use_finest=False)
         dirac_indexes = compute_dirac_indexes(uhist_y_scores, dirac_threshold)
 
         # Compute the supervised score histogram

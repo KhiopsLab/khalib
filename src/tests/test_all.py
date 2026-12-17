@@ -1109,8 +1109,15 @@ class TestHistogram:
         with pytest.raises(ValueError, match="'x' must not contain infinite values"):
             Histogram.from_data_and_breakpoints(x, [0.0, 0.5, 1.0], [0, 1])
 
-    def test_missing_full_information_rate_selects_last_histogram(self, monkeypatch):
-        # Capture the last candidate from a real report with information rates [0, 0]
+    @pytest.mark.parametrize(
+        ("interpretable_histogram_number", "expected_index"),
+        [(1, 0), (None, -1)],
+        ids=["interpretable", "missing-interpretable"],
+    )
+    def test_interpretable_histogram_number_selects_histogram(
+        self, monkeypatch, interpretable_histogram_number, expected_index
+    ):
+        # Neither candidate has an information rate of 100.
         read_report = khalib_main.kh.read_analysis_results_file
         candidates = []
 
@@ -1120,6 +1127,12 @@ class TestHistogram:
                 0
             ].modl_histograms
             assert histograms.information_rates == [0, 0]
+            if interpretable_histogram_number is None:
+                del histograms.interpretable_histogram_number
+            else:
+                histograms.interpretable_histogram_number = (
+                    interpretable_histogram_number
+                )
             candidates.extend(histograms.histograms)
             return report
 
@@ -1129,8 +1142,8 @@ class TestHistogram:
         histogram = Histogram.from_data(
             np.repeat([0.1, 0.9], 50), method="khiops", max_bins=10
         )
-        assert histogram.breakpoints == candidates[-1].bounds
-        assert histogram.freqs == candidates[-1].frequencies
+        assert histogram.breakpoints == candidates[expected_index].bounds
+        assert histogram.freqs == candidates[expected_index].frequencies
 
     @pytest.mark.parametrize("method", ["khiops", "eq-freq", "eq-width", "manual"])
     @pytest.mark.parametrize(
@@ -3291,7 +3304,8 @@ class TestReliabilityDiagram:
         def build_histogram(x, y=None, use_finest=False):
             if y is not None:
                 return supervised
-            return dirac if use_finest and use_dirac else density
+            assert use_finest is False
+            return dirac if use_dirac else density
 
         use_dirac = False
 
