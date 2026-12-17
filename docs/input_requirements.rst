@@ -13,8 +13,8 @@ Scores must be real numeric values representable as finite floats. Booleans,
 numeric strings, complex values (even with zero imaginary part), missing values
 (including NaN and pandas NA), infinities, and sparse matrices are not supported.
 Numeric object arrays are accepted when their elements satisfy these rules.
-Integer scores retain exact comparisons during manual and equal-frequency
-histogram bin lookup. Histograms built with Khiops (including equal-width bins)
+Integer scores retain exact comparisons during manual, equal-frequency, and
+equal-width histogram bin lookup. Histograms built with Khiops
 normalize lookup scores as Khiops does: round to ten significant digits with ties
 away from zero, convert magnitudes below 1e-100 to zero, and clip to [-1e100, 1e100].
 This does not change the original scores used to calculate calibration error.
