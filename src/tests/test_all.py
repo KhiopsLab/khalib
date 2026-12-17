@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache, partial
@@ -346,6 +347,33 @@ def is_target_inverted(y_fixture):
 
 
 class TestSingleCoreRunner:
+    def test_sample_warnings_are_filtered_only_during_initialization(self, monkeypatch):
+        sample_warning = "Sample datasets location does not exist (/missing/samples)."
+        runner = object()
+
+        def initialize_runner():
+            warnings.warn(sample_warning, UserWarning, stacklevel=2)
+            warnings.warn("Unrelated runner warning", UserWarning, stacklevel=2)
+            return runner
+
+        monkeypatch.setattr(khalib_main, "khiops_single_core_runner", None)
+        monkeypatch.setattr(khalib_main, "KhiopsLocalRunner", initialize_runner)
+        monkeypatch.setattr(khalib_main.kh, "get_runner", initialize_runner)
+        monkeypatch.setattr(khalib_main.kh, "set_runner", lambda runner: None)
+
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter("always")
+            with khalib_main.single_core_khiops_runner():
+                warnings.warn(sample_warning, UserWarning, stacklevel=2)
+            warnings.warn(sample_warning, UserWarning, stacklevel=2)
+
+        assert [str(warning.message) for warning in captured] == [
+            "Unrelated runner warning",
+            "Unrelated runner warning",
+            sample_warning,
+            sample_warning,
+        ]
+
     @pytest.mark.parametrize(
         ("platform", "original_btl", "expected_btl"),
         [
@@ -1972,6 +2000,40 @@ def _ovo_svc(probability):
 
 
 class TestKhalibClassifier:
+    def test_sample_warnings_are_filtered_during_estimator_fit(self, monkeypatch):
+        sample_warning = "Sample datasets location does not exist (/missing/samples)."
+
+        def failing_fit(self, x, y):
+            warnings.warn_explicit(
+                sample_warning,
+                UserWarning,
+                filename="runner.py",
+                lineno=1,
+                module="khiops.core.internals.runner",
+            )
+            warnings.warn("Unrelated fit warning", UserWarning, stacklevel=2)
+            raise RuntimeError("Estimator fit failed")
+
+        monkeypatch.setattr(KhiopsClassifier, "fit", failing_fit)
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="Estimator fit failed"):
+                KhalibClassifier(random_state=0).fit(
+                    np.arange(20).reshape(-1, 1), np.tile([0, 1], 10)
+                )
+            warnings.warn_explicit(
+                sample_warning,
+                UserWarning,
+                filename="runner.py",
+                lineno=1,
+                module="khiops.core.internals.runner",
+            )
+
+        assert [str(warning.message) for warning in captured] == [
+            "Unrelated fit warning",
+            sample_warning,
+        ]
+
     @pytest.mark.parametrize("random_state", [True, np.bool_(True)])
     def test_fit_rejects_boolean_random_state(self, random_state):
         x = np.arange(60).reshape(-1, 1)

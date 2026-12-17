@@ -45,6 +45,11 @@ def build_single_core_khiops_runner():
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(action="ignore", message=".*Too few cores:.*")
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Sample datasets location does not exist \(",
+                    category=UserWarning,
+                )
                 global khiops_single_core_runner
                 khiops_single_core_runner = KhiopsLocalRunner()
         finally:
@@ -65,7 +70,13 @@ def single_core_khiops_runner():
         try:
             if khiops_single_core_runner is None:
                 build_single_core_khiops_runner()
-            default_runner = kh.get_runner()
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Sample datasets location does not exist \(",
+                    category=UserWarning,
+                )
+                default_runner = kh.get_runner()
             kh.set_runner(khiops_single_core_runner)
             try:
                 yield
@@ -1375,7 +1386,14 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             x_train, x_calib, y_train, y_calib = train_test_split(
                 X, y, train_size=self.train_size, random_state=self.random_state
             )
-            fitted_estimator.fit(x_train, y_train)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Sample datasets location does not exist \(",
+                    category=UserWarning,
+                    module=r"khiops\.core\.internals\.runner",
+                )
+                fitted_estimator.fit(x_train, y_train)
         else:
             fitted_estimator = deepcopy(estimator)
             x_calib, y_calib = X, y
