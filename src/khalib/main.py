@@ -10,6 +10,7 @@ import warnings
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 import numpy as np
 import pandas as pd
@@ -187,6 +188,17 @@ def _validate_max_bins(max_bins):
     return int(max_bins)
 
 
+def _normalize_khiops_scores(values):
+    """Matches Khiops' ten-digit rounding, underflow, and range clipping."""
+    values = np.asarray(values)
+    with localcontext(prec=10, rounding=ROUND_HALF_UP):
+        normalized = [
+            float(+Decimal(str(value))) if abs(value) >= 1e-100 else 0.0
+            for value in values.flat
+        ]
+    return np.clip(np.array(normalized).reshape(values.shape), -1e100, 1e100)
+
+
 def _find_bin_indexes(breakpoints, values):
     """Finds left-open, right-closed bins with exact integer comparisons."""
     values = np.asarray(values)
@@ -313,7 +325,7 @@ class Histogram:
     Attributes
     ----------
     breakpoints : list[float]
-        Strictly increasing bin breakpoints.
+        Increasing bin breakpoints; the first two may coincide for a singleton bin.
     freqs : list of float
         Finite, nonnegative bin frequencies.
     densities : list[float]
@@ -337,14 +349,17 @@ class Histogram:
     .. rubric:: Integer precision
 
     NumPy integer endpoints are stored as Python integers to avoid fixed-width
-    overflow. Integer scores and endpoints retain exact comparisons during lookup.
+    overflow. Integer scores and endpoints retain exact comparisons during lookup
+    for manual and equal-frequency histograms. Histograms built with Khiops
+    (including equal-width bins) round lookup scores to ten significant digits,
+    convert magnitudes below 1e-100 to zero, and clip to [-1e100, 1e100].
 
     .. rubric:: Density limits
 
-    Positive infinite densities caused by overflow are capped at the largest
-    finite float. For capped bins, density times bin width no longer equals the
-    bin's probability mass. Widths exceeding the floating-point range are scaled
-    to preserve representable densities.
+    Positive infinite densities caused by overflow or a singleton first bin are
+    capped at the largest finite float. For capped bins, density times bin width
+    no longer equals the bin's probability mass. Widths exceeding the
+    floating-point range are scaled to preserve representable densities.
     """
 
     breakpoints: list[float]
@@ -353,6 +368,7 @@ class Histogram:
     target_freqs: list[tuple] = field(default_factory=list)
     classes: list = field(default_factory=list)
     target_probas: list[tuple] = field(init=False, default_factory=list)
+    _khiops_lookup: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def n_bins(self) -> int:
@@ -588,7 +604,9 @@ class Histogram:
                 # Compute the supervised fields if y was provided
                 if y is not None:
                     y_indexes = le.transform(y)
-                    x_bin_indexes = _find_bin_indexes(breakpoints, x)
+                    x_bin_indexes = _find_bin_indexes(
+                        breakpoints, _normalize_khiops_scores(x)
+                    )
                     target_freqs = _count_target_frequencies(
                         x_bin_indexes, y_indexes, len(breakpoints) - 1, len(le.classes_)
                     )
@@ -615,12 +633,14 @@ class Histogram:
             elif y is not None:
                 target_freqs = [tuple(np.unique(y, return_counts=True)[1].tolist())]
 
-        return cls(
+        histogram = cls(
             breakpoints=breakpoints,
             freqs=freqs,
             target_freqs=target_freqs if y is not None else [],
             classes=le.classes_.tolist() if y is not None else [],
         )
+        histogram._khiops_lookup = True
+        return histogram
 
     @classmethod
     def from_data_and_breakpoints(
@@ -633,7 +653,7 @@ class Histogram:
         x : array-like of shape (n_samples,) or (n_samples, 1)
             Values to discretize.
         breakpoints : list[float]
-            Strictly increasing bin edges.
+            Increasing bin edges; the first two may coincide for a singleton bin.
         y : array-like of shape (n_samples,) or (n_samples, 1), optional
             Target values corresponding to ``x``.
 
@@ -708,7 +728,8 @@ class Histogram:
             if not isinstance(breakpoint, int) and math.isinf(breakpoint):
                 raise ValueError(f"`breakpoints` contains infinity at index {i}.")
         for i in range(n_bins := len(self.breakpoints) - 1):
-            if (left := self.breakpoints[i]) >= (right := self.breakpoints[i + 1]):
+            left, right = self.breakpoints[i : i + 2]
+            if left > right or (i > 0 and left == right):
                 raise ValueError(
                     "`breakpoints` must be increasing, "
                     f"but at index {i} we have {left} >= {right}."
@@ -782,7 +803,9 @@ class Histogram:
             left, right = self.breakpoints[i : i + 2]
             probability = freq / total_freq
             # Halve finite endpoints when their difference would overflow
-            if (
+            if left == right:
+                density = math.inf if freq > 0 else 0.0
+            elif (
                 not isinstance(left, int)
                 and not isinstance(right, int)
                 and math.isfinite(left)
@@ -838,6 +861,8 @@ class Histogram:
         if value.ndim != 0:
             raise ValueError("'value' must be a scalar.")
         _check_no_infinite_values(value, "value")
+        if self._khiops_lookup:
+            value = _normalize_khiops_scores(value)
         value = value.item()
         if isinstance(value, np.integer):
             value = int(value)
@@ -868,6 +893,8 @@ class Histogram:
         """
         values = _as_score_array(values, "values")
         _check_no_infinite_values(values, "values")
+        if self._khiops_lookup:
+            values = _normalize_khiops_scores(values)
         return _find_bin_indexes(self.breakpoints, values)
 
 
