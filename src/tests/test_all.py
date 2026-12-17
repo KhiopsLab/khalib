@@ -517,6 +517,79 @@ class TestSingleCoreRunner:
 
 
 class TestHistogram:
+    @pytest.mark.parametrize(
+        ("score", "expected"),
+        [
+            pytest.param(1.2345678905, 1.234567891, id="positive-tie"),
+            pytest.param(-1.2345678905, -1.234567891, id="negative-tie"),
+            pytest.param(1.2345678904, 1.23456789, id="below-tie"),
+            pytest.param(9.9999999995, 10.0, id="rounding-carry"),
+            pytest.param(1e101, 1e100, id="positive-clipping"),
+            pytest.param(-1e101, -1e100, id="negative-clipping"),
+            pytest.param(1e-101, 0.0, id="positive-underflow"),
+            pytest.param(-1e-101, 0.0, id="negative-underflow"),
+            pytest.param(1e-100, 1e-100, id="smallest-magnitude"),
+            pytest.param(12345678905, 12345678910.0, id="integer-tie"),
+        ],
+    )
+    def test_khiops_score_normalization(self, score, expected):
+        assert khalib_main._normalize_khiops_scores(score).item() == expected
+
+    @pytest.mark.parametrize(
+        ("method", "freqs", "target_freqs"),
+        [
+            pytest.param("khiops", [30, 60], [(30, 0), (0, 60)], id="singleton"),
+            pytest.param("eq-width", [60, 30], [(30, 30), (0, 30)], id="equal-width"),
+        ],
+    )
+    def test_khiops_lookup_matches_report_counts(self, method, freqs, target_freqs):
+        scores = np.repeat([0.017788651574, 0.017788651584, 0.017788651594], 30)
+        labels = np.repeat([0, 1, 1], 30)
+        histogram = Histogram.from_data(scores, labels, method=method, max_bins=2)
+        assert histogram.freqs == freqs
+        assert histogram.target_freqs == target_freqs
+        indexes = histogram.vfind(scores)
+        np.testing.assert_array_equal(np.bincount(indexes), freqs)
+        np.testing.assert_array_equal(
+            histogram.vfind(scores.reshape(-1, 1)).reshape(-1), indexes
+        )
+        assert [histogram.find(value) for value in scores] == indexes.tolist()
+        assert [
+            tuple(np.bincount(labels[indexes == i], minlength=2))
+            for i in range(histogram.n_bins)
+        ] == target_freqs
+
+    @pytest.mark.parametrize("method", ["manual", "eq-freq"])
+    def test_non_khiops_lookup_keeps_raw_precision(self, method):
+        scores = [0.12345678902, 0.12345678904]
+        if method == "manual":
+            histogram = Histogram.from_data_and_breakpoints(
+                scores, [0.0, 0.12345678903, 1.0]
+            )
+        else:
+            histogram = Histogram.from_data(scores, method=method, max_bins=2)
+        np.testing.assert_array_equal(histogram.vfind(scores), [0, 1])
+        assert [histogram.find(value) for value in scores] == [0, 1]
+
+    @pytest.mark.parametrize(
+        ("freqs", "densities"),
+        [
+            pytest.param([1, 1], [float(np.finfo(float).max), 0.5], id="nonempty"),
+            pytest.param([0, 1], [0.0, 1.0], id="empty"),
+        ],
+    )
+    def test_singleton_first_bin(self, freqs, densities):
+        histogram = Histogram([0.0, 0.0, 1.0], freqs)
+        assert histogram.densities == densities
+        scores = [-0.1, 0.0, float(np.nextafter(0.0, np.inf)), 1.0]
+        np.testing.assert_array_equal(histogram.vfind(scores), [0, 0, 1, 1])
+        assert [histogram.find(value) for value in scores] == [0, 0, 1, 1]
+
+    @pytest.mark.parametrize("breakpoints", [[1.0, 0.0], [0.0, 1.0, 1.0], [0, 0, 0]])
+    def test_rejects_decreasing_or_later_duplicate_breakpoints(self, breakpoints):
+        with pytest.raises(ValueError, match="`breakpoints` must be increasing"):
+            Histogram(breakpoints, [1] * (len(breakpoints) - 1))
+
     @pytest.mark.parametrize("method", ["typo", "", None, []])
     def test_rejects_invalid_binning_method(self, method):
         with pytest.raises(ValueError, match="method must be in") as exc:
@@ -1456,6 +1529,15 @@ def fixture_fixed_folds(monkeypatch):
 
 
 class TestECE:
+    @pytest.mark.parametrize("correction", ["none", "v-ece"])
+    def test_khiops_normalization_preserves_raw_score_residuals(self, correction):
+        scores = np.full(40, 0.12345678904)
+        labels = np.tile([0, 1], 20)
+        assert calibration_error(
+            scores, labels, correction=correction
+        ) == pytest.approx(0.37654321096, rel=0, abs=1e-15)
+        np.testing.assert_array_equal(scores, np.full(40, 0.12345678904))
+
     def test_v_ece_uses_sample_and_bin_level_directions(self, fixed_folds, monkeypatch):
         histogram_inputs = []
 
