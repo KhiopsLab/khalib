@@ -1610,7 +1610,7 @@ def fixture_fixed_folds(monkeypatch):
 
 
 class TestECE:
-    @pytest.mark.parametrize("correction", ["none", "v-ece"])
+    @pytest.mark.parametrize("correction", ["none", "v-ece-khalib", "v-ece-beta"])
     def test_khiops_normalization_preserves_raw_score_residuals(self, correction):
         scores = np.full(40, 0.12345678904)
         labels = np.tile([0, 1], 20)
@@ -1633,7 +1633,7 @@ class TestECE:
         assert calibration_error(
             scores,
             labels,
-            correction="v-ece",
+            correction="v-ece-khalib",
             method="label-bin",
             histogram_method="eq-freq",
             n_splits=2,
@@ -1642,7 +1642,7 @@ class TestECE:
             calibration_error(
                 scores,
                 labels,
-                correction="v-ece",
+                correction="v-ece-khalib",
                 method="bin",
                 histogram_method="eq-freq",
                 n_splits=2,
@@ -1665,7 +1665,7 @@ class TestECE:
             calibration_error(
                 [0.1, 0.3, 0.3, 0.7],
                 [0, 1, 0, 1],
-                correction="v-ece",
+                correction="v-ece-khalib",
                 method="label-bin",
                 histogram_method="eq-freq",
                 n_splits=2,
@@ -1686,7 +1686,7 @@ class TestECE:
             calibration_error(
                 [0.8, 0.9, 0.1, 0.2],
                 [0, 1, 0, 1],
-                correction="v-ece",
+                correction="v-ece-khalib",
                 histogram_method="eq-freq",
                 n_splits=2,
             )
@@ -1698,10 +1698,95 @@ class TestECE:
         ece = calibration_error(
             [0.2, 0.3, 0.7, 0.8],
             [0, 0, 1, 1],
-            correction="v-ece",
+            correction="v-ece-khalib",
             n_splits=2,
         )
         assert isinstance(ece, float)
+
+    def test_beta_v_ece_fits_training_folds_and_scores_held_out_samples(
+        self, fixed_folds
+    ):
+        scores = np.array([0.0, 0.4, 0.6, 1.0])
+        labels = np.array([1, 0, 0, 1])
+        directions = np.empty(len(scores))
+        clipped = np.clip(scores, 1e-15, 1 - 1e-15)
+        features = np.column_stack((np.log(clipped), -np.log1p(-clipped)))
+        for train, held_out in [([2, 3], [0, 1]), ([0, 1], [2, 3])]:
+            model = LogisticRegression(C=1, solver="lbfgs", tol=1e-12, max_iter=1000)
+            model.fit(features[train], labels[train])
+            predictions = model.predict_proba(features[held_out])[:, 1]
+            directions[held_out] = np.sign(scores[held_out] - predictions)
+        expected = max(0.0, np.mean(directions * (scores - labels)))
+
+        assert calibration_error(
+            scores, labels, correction="v-ece-beta", n_splits=2
+        ) == pytest.approx(expected)
+        assert expected == pytest.approx(0.5)
+
+    def test_beta_v_ece_clips_only_after_aggregating_folds(self, fixed_folds):
+        assert calibration_error(
+            [0.094, 0.976, 0.761, 0.786],
+            [0, 1, 0, 1],
+            correction="v-ece-beta",
+            n_splits=2,
+        ) == pytest.approx(0.10725)
+
+    @pytest.mark.filterwarnings("error")
+    def test_beta_v_ece_supports_single_class_training_complements(self, fixed_folds):
+        assert (
+            calibration_error(
+                [0.2, 0.3, 0.7, 0.8],
+                [0, 0, 1, 1],
+                correction="v-ece-beta",
+                n_splits=2,
+            )
+            == 0.0
+        )
+
+    def test_beta_v_ece_supports_top_label_multiclass_scores(self, fixed_folds):
+        scores = [[0.8, 0.1, 0.1], [0.1, 0.7, 0.2], [0.1, 0.2, 0.7], [0.6, 0.2, 0.2]]
+        labels = [0, 2, 2, 1]
+        assert calibration_error(
+            scores, labels, correction="v-ece-beta", n_splits=2
+        ) == calibration_error(
+            [0.8, 0.7, 0.7, 0.6],
+            [1, 0, 1, 0],
+            correction="v-ece-beta",
+            n_splits=2,
+        )
+
+    def test_beta_v_ece_ignores_histogram_options(self, fixed_folds, monkeypatch):
+        def unexpected_histogram(*args, **kwargs):
+            pytest.fail("Beta V-ECE must not fit a histogram")
+
+        monkeypatch.setattr(Histogram, "from_data", unexpected_histogram)
+        args = ([0.1, 0.4, 0.6, 0.9], [0, 1, 0, 1])
+        kwargs = {"correction": "v-ece-beta", "n_splits": 2}
+        assert calibration_error(*args, **kwargs) == calibration_error(
+            *args, histogram_method="eq-width", max_bins=2, **kwargs
+        )
+
+    def test_beta_v_ece_rejects_bin_method(self):
+        with pytest.raises(ValueError, match="must be 'label-bin'"):
+            calibration_error([0.1, 0.9], [0, 1], correction="v-ece-beta", method="bin")
+
+    def test_beta_v_ece_reports_optimization_failure(self, fixed_folds, monkeypatch):
+        class Failure:
+            success = False
+            message = "optimization failed"
+
+        monkeypatch.setattr(khalib_main, "minimize", lambda *args, **kwargs: Failure())
+        with pytest.raises(RuntimeError, match="optimization failed"):
+            calibration_error(
+                [0.1, 0.4, 0.6, 0.9],
+                [0, 1, 0, 1],
+                correction="v-ece-beta",
+                n_splits=2,
+            )
+
+    def test_old_v_ece_name_is_rejected(self):
+        with pytest.raises(ValueError, match="'correction'"):
+            calibration_error([0.1, 0.9], [0, 1], correction="v-ece")
 
     def test_v_ece_supports_top_label_multiclass_scores(self, fixed_folds, monkeypatch):
         fitted = []
@@ -1721,7 +1806,7 @@ class TestECE:
             calibration_error(
                 scores,
                 [0, 2, 2, 1],
-                correction="v-ece",
+                correction="v-ece-khalib",
                 histogram_method="eq-freq",
                 n_splits=2,
             )
@@ -1740,21 +1825,23 @@ class TestECE:
             ({"random_state": True}, TypeError, "must not be a boolean"),
         ],
     )
-    def test_v_ece_rejects_unsupported_options(self, kwargs, error, match):
+    @pytest.mark.parametrize("correction", ["v-ece-khalib", "v-ece-beta"])
+    def test_v_ece_rejects_unsupported_options(self, correction, kwargs, error, match):
         with pytest.raises(error, match=match):
             calibration_error(
                 [0.2, 0.8],
                 [0, 1],
-                correction="v-ece",
+                correction=correction,
                 **kwargs,
             )
 
-    def test_v_ece_rejects_classwise_multiclass_scores(self):
+    @pytest.mark.parametrize("correction", ["v-ece-khalib", "v-ece-beta"])
+    def test_v_ece_rejects_classwise_multiclass_scores(self, correction):
         with pytest.raises(ValueError, match="must be 'top-label'"):
             calibration_error(
                 [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]],
                 [0, 1, 2],
-                correction="v-ece",
+                correction=correction,
                 multi_class_method="classwise",
                 n_splits=2,
             )
@@ -1766,12 +1853,15 @@ class TestECE:
             ([0.2, 1.1], r"values in \[0, 1\]"),
         ],
     )
-    def test_v_ece_rejects_scores_outside_probability_range(self, scores, match):
+    @pytest.mark.parametrize("correction", ["v-ece-khalib", "v-ece-beta"])
+    def test_v_ece_rejects_scores_outside_probability_range(
+        self, correction, scores, match
+    ):
         with pytest.raises(ValueError, match=match):
             calibration_error(
                 scores,
                 [0, 1],
-                correction="v-ece",
+                correction=correction,
                 histogram_method="eq-freq",
                 n_splits=2,
             )
@@ -1781,7 +1871,7 @@ class TestECE:
         labels = [0, 1, 1, 0, 0, 1]
         kwargs = {"histogram_method": "eq-freq", "n_splits": 2}
         assert calibration_error(scores, labels, **kwargs) == calibration_error(
-            scores, labels, correction="v-ece", **kwargs
+            scores, labels, correction="v-ece-khalib", **kwargs
         )
         assert calibration_error(scores, labels, **kwargs) != legacy_ece(
             scores, labels, **kwargs
@@ -2056,13 +2146,13 @@ class TestECE:
                 id="ece-bin",
             ),
             pytest.param(
-                "v-ece",
+                "v-ece-khalib",
                 "label-bin",
                 {"sigmoid_stair": 5e-3, "sine_cube_root": 5e-3, "identity": 2.5e-2},
                 id="v-ece-label-bin",
             ),
             pytest.param(
-                "v-ece",
+                "v-ece-khalib",
                 "bin",
                 {"sigmoid_stair": 2e-2, "sine_cube_root": 5e-3, "identity": 2.5e-2},
                 id="v-ece-bin",
