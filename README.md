@@ -13,7 +13,8 @@
   score calibration.
 
 These features are based on Khiops's non-parametric supervised histograms, so there is no need to
-specify the number and width of the bins, as they are automatically estimated from data.
+specify the number and width of the bins, as they are automatically estimated from data. By
+default, calibration interpolates linearly between the mean scores of the histogram bins.
 
 [khiops-org]: https://khiops.org
 [sk-calclf]: https://scikit-learn.org/stable/modules/generated/sklearn.calibration.CalibratedClassifierCV.html

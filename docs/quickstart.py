@@ -74,7 +74,9 @@ _ = khalib.build_reliability_diagram(y_scores_test, y_test)
 # %% [markdown]
 # Now we wrap the fitted `GaussianNB` model in `KhalibClassifier` and fit the wrapper
 # on the calibration split. This learns the calibration mapping without retraining the
-# classifier on calibration data.
+# classifier on calibration data. By default, the mapping interpolates linearly between
+# the mean scores of the Khiops histogram bins, so scores in the same bin keep distinct
+# calibrated values.
 
 # %%
 # We fit the wrapper and compute calibrated scores for the test set:
@@ -88,9 +90,8 @@ print("CALIBRATED GNB ECE:", calib_ece_test)
 print("Reduction:", (ece_test - calib_ece_test) / ece_test)
 
 # %% [markdown]
-# In this run, we see the calibration error fall by about 90%. We now plot the
-# calibrated scores. The reliability diagram detects point-mass score distributions
-# and displays those masses as Dirac deltas:
+# In this run, we see the calibration error fall by about half. We now plot the
+# reliability diagram of the calibrated scores:
 
 # %%
 _ = khalib.build_reliability_diagram(y_calib_scores_test, y_test)
@@ -99,7 +100,9 @@ _ = khalib.build_reliability_diagram(y_calib_scores_test, y_test)
 # ## calibrate_binary function + Histogram class
 #
 # We also apply the same calibration directly with `calibrate_binary` and a
-# `Histogram` object. This lets us build and inspect the histogram ourselves.
+# `Histogram` object. This lets us build and inspect the histogram ourselves. To map
+# each bin to its constant positive-class frequency instead, pass `linearize=False` to
+# `calibrate_binary` or `method="khiops"` to `KhalibClassifier`.
 
 # %%
 # First, we compute scores on the calibration split and build a supervised histogram

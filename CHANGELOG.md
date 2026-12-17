@@ -5,10 +5,27 @@
 ### Added
 
 - Add beta-calibrated V-ECE to `calibration_error` via `correction="v-ece-beta"`.
+- Add piecewise-linear calibration through bin mean scores, preserving the calibration-sample
+  positive rate: `KhalibClassifier(method="khiops-linear")` and `calibrate_binary(linearize=True)`.
+- Add `force_edges` to `KhalibClassifier` and `calibrate_binary` to map scores 0 and 1 to
+  probabilities 0 and 1 in linear calibration.
+- Add `force_edges` to `build_reliability_diagram`, enabled by default, to pin the linear
+  calibration curve to probabilities 0 and 1 at scores 0 and 1.
+- Add `KhalibClassifier.curves_` with the fitted linear calibration nodes.
+- Add per-bin score statistics to `Histogram`: `score_means`, `score_ranges`,
+  `score_lower_moments`, and `score_upper_moments`.
 
 ### Changed
 
 - Rename the default `calibration_error` correction from `v-ece` to `v-ece-khalib`.
+- Use linear calibration by default in `KhalibClassifier` and `calibrate_binary`. Pass
+  `method="khiops"` or `linearize=False` for the previous piecewise-constant calibration.
+- Use linear calibration by default in `build_reliability_diagram`; pass `method="khiops"`
+  for the previous staircase diagram.
+- Force calibration probabilities to 0 and 1 at scores 0 and 1 by default in
+  `KhalibClassifier` and `calibrate_binary`. Pass `force_edges=False` to retain flat tails.
+- Include score statistics in `Histogram` equality and representation. Histograms built with the
+  factory methods compute them; manually constructed histograms may omit them.
 
 ## [0.8]
 
