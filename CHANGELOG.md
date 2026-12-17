@@ -13,6 +13,7 @@
   in-sample estimators; classwise multiclass ECE is available only in this mode.
 - Build equal-frequency histogram bins with NumPy instead of Khiops, keeping tied scores together
   and merging duplicate splits or gaps without a representable midpoint.
+- Build equal-width histograms without Khiops, retaining raw score precision and empty bins.
 
 ### Removed
 

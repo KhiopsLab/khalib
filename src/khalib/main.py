@@ -269,6 +269,33 @@ def _equal_frequency_histogram(x, n_bins):
     return freqs.tolist(), edges
 
 
+def _equal_width_histogram(x, n_bins):
+    """Returns counts and equally spaced edges over the observed score range."""
+    lower, upper = x[[x.argmin(), x.argmax()]].tolist()
+    if lower == upper:
+        return _equal_frequency_histogram(x, 1)
+
+    # Interpolate without overflowing the span or rounding integer endpoints.
+    edges = [lower]
+    span = upper - lower
+    for i in range(1, n_bins):
+        if isinstance(lower, int) and isinstance(upper, int):
+            numerator = lower * (n_bins - i) + upper * i
+            edge = (
+                numerator // n_bins if numerator % n_bins == 0 else numerator / n_bins
+            )
+        elif math.isfinite(span):
+            edge = lower + span * (i / n_bins)
+        else:
+            edge = lower * (1 - i / n_bins) + upper * (i / n_bins)
+        if edges[-1] < edge < upper:
+            edges.append(edge)
+    edges.append(upper)
+    bin_indexes = _find_bin_indexes(edges, x)
+    freqs = np.bincount(bin_indexes, minlength=len(edges) - 1)
+    return freqs.tolist(), edges
+
+
 def _validate_nonempty_bin_scores(histogram, y_scores, operation):
     """Rejects score samples that map to empty bins."""
     bin_indexes = histogram.vfind(y_scores)
@@ -350,8 +377,8 @@ class Histogram:
 
     NumPy integer endpoints are stored as Python integers to avoid fixed-width
     overflow. Integer scores and endpoints retain exact comparisons during lookup
-    for manual and equal-frequency histograms. Histograms built with Khiops
-    (including equal-width bins) round lookup scores to ten significant digits,
+    for manual, equal-frequency, and equal-width histograms. Histograms built
+    with Khiops round lookup scores to ten significant digits,
     convert magnitudes below 1e-100 to zero, and clip to [-1e100, 1e100].
 
     .. rubric:: Density limits
@@ -411,7 +438,9 @@ class Histogram:
             - "eq-freq": Equal-frequency quantile bins, with boundaries midway
               between adjacent distinct scores. Tied scores stay in the same bin,
               so bin counts can differ.
-            - "eq-width": Equal-width bins.
+            - "eq-width": Equal-width bins spanning the observed score range.
+              Empty bins are retained; duplicate edges caused by limited
+              floating-point precision are merged.
 
             For "eq-freq" and "eq-width", ``y`` does not affect bin boundaries.
         max_bins : int, default=0
@@ -451,18 +480,17 @@ class Histogram:
         if x.size == 0:
             raise ValueError("'x' must contain at least one sample.")
 
-        # Validate and translate the binning method to its Khiops name
-        khiops_methods = {
-            "khiops": "MODL",
-            "eq-freq": "EqualFrequency",
-            "eq-width": "EqualWidth",
-        }
-        if not isinstance(method, str) or method not in khiops_methods:
-            raise ValueError(
-                f"method must be in {list(khiops_methods)}. It is '{method}'"
+        # Build fixed-bin histograms locally.
+        methods = ["khiops", "eq-freq", "eq-width"]
+        if not isinstance(method, str) or method not in methods:
+            raise ValueError(f"method must be in {methods}. It is '{method}'")
+        if method != "khiops":
+            build_histogram = (
+                _equal_frequency_histogram
+                if method == "eq-freq"
+                else _equal_width_histogram
             )
-        if method == "eq-freq":
-            freqs, breakpoints = _equal_frequency_histogram(x, max_bins or 10)
+            freqs, breakpoints = build_histogram(x, max_bins or 10)
             if y is None:
                 return cls(breakpoints=breakpoints, freqs=freqs)
             le = LabelEncoder().fit(y)
@@ -476,11 +504,6 @@ class Histogram:
                 target_freqs=target_freqs,
                 classes=le.classes_.tolist(),
             )
-        khiops_method = khiops_methods[method]
-
-        # Supplying a target would make Khiops ignore equal-width binning
-        y_khiops = y if method == "khiops" else None
-
         # Create Khiops dictionary
         kdom = kh.DictionaryDomain()
         kdic = kh.Dictionary()
@@ -490,7 +513,7 @@ class Histogram:
         var.name = "x"
         var.type = "Numerical"
         kdic.add_variable(var)
-        if y_khiops is not None:
+        if y is not None:
             var = kh.Variable()
             var.name = "y"
             var.type = "Categorical"
@@ -509,8 +532,8 @@ class Histogram:
 
             # Create data table file for khiops
             df_spec = {"x": x}
-            if y_khiops is not None:
-                df_spec["y"] = y_khiops
+            if y is not None:
+                df_spec["y"] = y
             output_df = pd.DataFrame(df_spec)
             output_table_path = f"{work_dir}/hist-data.txt"
             output_df.to_csv(output_table_path, sep="\t", index=False)
@@ -526,13 +549,13 @@ class Histogram:
                 kdom,
                 "scores",
                 output_table_path,
-                "y" if y_khiops is not None else "",
+                "y" if y is not None else "",
                 f"{work_dir}/report.khj",
                 sample_percentage=100,
                 field_separator="\t",
                 header_line=True,
                 max_trees=0,
-                discretization_method=khiops_method,
+                discretization_method="MODL",
                 max_parts=max_bins,
                 do_data_preparation_only=True,
             )
@@ -574,32 +597,20 @@ class Histogram:
                 ]
             # Unsupervised khiops execution
             else:
-                # Case 'eq-width'
-                if score_stats.modl_histograms is None:
-                    # Create the breakpoints
-                    breakpoints = [
-                        part.lower_bound for part in dg.dimensions[0].partition
-                    ]
-                    breakpoints.append(dg.dimensions[0].partition[-1].upper_bound)
-
-                    # Recover the frequencies
-                    freqs = dg.frequencies.copy()
-                # Case 'khiops': Recover the histogram from the modl_histogram field
+                if use_finest:
+                    histogram_index = -1
+                elif 100 in score_stats.modl_histograms.information_rates:
+                    histogram_index = (
+                        score_stats.modl_histograms.information_rates.index(100)
+                    )
                 else:
-                    if use_finest:
-                        histogram_index = -1
-                    elif 100 in score_stats.modl_histograms.information_rates:
-                        histogram_index = (
-                            score_stats.modl_histograms.information_rates.index(100)
-                        )
-                    else:
-                        histogram_index = -1
-                    breakpoints = score_stats.modl_histograms.histograms[
-                        histogram_index
-                    ].bounds
-                    freqs = score_stats.modl_histograms.histograms[
-                        histogram_index
-                    ].frequencies
+                    histogram_index = -1
+                breakpoints = score_stats.modl_histograms.histograms[
+                    histogram_index
+                ].bounds
+                freqs = score_stats.modl_histograms.histograms[
+                    histogram_index
+                ].frequencies
 
                 # Compute the supervised fields if y was provided
                 if y is not None:

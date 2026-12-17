@@ -535,17 +535,12 @@ class TestHistogram:
     def test_khiops_score_normalization(self, score, expected):
         assert khalib_main._normalize_khiops_scores(score).item() == expected
 
-    @pytest.mark.parametrize(
-        ("method", "freqs", "target_freqs"),
-        [
-            pytest.param("khiops", [30, 60], [(30, 0), (0, 60)], id="singleton"),
-            pytest.param("eq-width", [60, 30], [(30, 30), (0, 30)], id="equal-width"),
-        ],
-    )
-    def test_khiops_lookup_matches_report_counts(self, method, freqs, target_freqs):
+    def test_khiops_lookup_matches_report_counts(self):
         scores = np.repeat([0.017788651574, 0.017788651584, 0.017788651594], 30)
         labels = np.repeat([0, 1, 1], 30)
-        histogram = Histogram.from_data(scores, labels, method=method, max_bins=2)
+        freqs = [30, 60]
+        target_freqs = [(30, 0), (0, 60)]
+        histogram = Histogram.from_data(scores, labels, max_bins=2)
         assert histogram.freqs == freqs
         assert histogram.target_freqs == target_freqs
         indexes = histogram.vfind(scores)
@@ -559,7 +554,7 @@ class TestHistogram:
             for i in range(histogram.n_bins)
         ] == target_freqs
 
-    @pytest.mark.parametrize("method", ["manual", "eq-freq"])
+    @pytest.mark.parametrize("method", ["manual", "eq-freq", "eq-width"])
     def test_non_khiops_lookup_keeps_raw_precision(self, method):
         scores = [0.12345678902, 0.12345678904]
         if method == "manual":
@@ -1208,6 +1203,91 @@ class TestHistogram:
         assert histogram.target_freqs == [(1, 1, 1), (1, 0, 1)]
 
     @pytest.mark.parametrize(
+        ("x", "max_bins", "edges", "counts"),
+        [
+            pytest.param([0, 1, 2, 3, 4], 2, [0, 2, 4], [3, 2], id="right-closed"),
+            pytest.param(
+                [0, 0, 0, 1],
+                4,
+                [0, 0.25, 0.5, 0.75, 1],
+                [3, 0, 0, 1],
+                id="empty-bins",
+            ),
+            pytest.param(
+                [0, 10],
+                0,
+                list(range(11)),
+                [1] + [0] * 8 + [1],
+                id="default-bin-limit",
+            ),
+            pytest.param(
+                [0, 2],
+                4,
+                [0, 0.5, 1, 1.5, 2],
+                [1, 0, 0, 1],
+                id="more-bins-than-samples",
+            ),
+            pytest.param([0, 1, 2], 1, [0, 2], [3], id="single-bin"),
+            pytest.param(
+                [1.0, np.nextafter(1.0, np.inf)],
+                10,
+                [1.0, np.nextafter(1.0, np.inf)],
+                [2],
+                id="duplicate-float-edges",
+            ),
+            pytest.param(
+                [2**60, 2**60 + 1, 2**60 + 2],
+                2,
+                [2**60, 2**60 + 1, 2**60 + 2],
+                [2, 1],
+                id="exact-integer-edges",
+            ),
+            pytest.param(
+                [-(2**100), 2**100 - 1],
+                2,
+                [-(2**100), -0.5, 2**100 - 1],
+                [1, 1],
+                id="integer-cancellation",
+            ),
+        ],
+    )
+    def test_equal_width_bins(self, x, max_bins, edges, counts):
+        histogram = Histogram.from_data(x, method="eq-width", max_bins=max_bins)
+        assert histogram.breakpoints == edges
+        assert histogram.freqs == counts
+        np.testing.assert_array_equal(
+            np.bincount(histogram.vfind(x), minlength=histogram.n_bins), counts
+        )
+        assert [histogram.find(value) for value in x] == histogram.vfind(x).tolist()
+
+    @pytest.mark.parametrize("supervised", [False, True])
+    def test_equal_width_does_not_run_khiops(self, monkeypatch, supervised):
+        def unexpected_execution(*args, **kwargs):
+            pytest.fail("Equal-width binning must not invoke Khiops")
+
+        monkeypatch.setattr(khalib_main.kh, "DictionaryDomain", unexpected_execution)
+        monkeypatch.setattr(
+            khalib_main, "single_core_khiops_runner", unexpected_execution
+        )
+        x = np.array([[0], [1], [2], [4]])
+        y = np.array([[10], [2], [3], [10]]) if supervised else None
+        histogram = Histogram.from_data(x, y, method="eq-width", max_bins=4)
+        assert histogram.breakpoints == [0, 1, 2, 3, 4]
+        assert histogram.freqs == [2, 1, 0, 1]
+        if supervised:
+            assert histogram.classes == [2, 3, 10]
+            assert histogram.target_freqs == [
+                (1, 0, 1),
+                (0, 1, 0),
+                (0, 0, 0),
+                (0, 0, 1),
+            ]
+            assert histogram.target_probas[2] == (0.0, 0.0, 0.0)
+        else:
+            assert histogram.classes == []
+            assert histogram.target_freqs == []
+
+    @pytest.mark.parametrize(
         "x",
         [
             pytest.param([np.finfo(float).max] * 2, id="constant-float-limit"),
@@ -1215,9 +1295,10 @@ class TestHistogram:
             pytest.param([2**53 + i for i in range(1, 32)], id="large-integers"),
         ],
     )
-    def test_equal_frequency_extreme_scores_preserve_statistics(self, x):
+    @pytest.mark.parametrize("method", ["eq-freq", "eq-width"])
+    def test_fixed_bin_extreme_scores_preserve_statistics(self, x, method):
         y = np.arange(len(x)) % 2
-        histogram = Histogram.from_data(x, y, method="eq-freq", max_bins=2)
+        histogram = Histogram.from_data(x, y, method=method, max_bins=2)
         assert histogram.n_bins <= 2
         assert np.isfinite(histogram.breakpoints).all()
         assert histogram.breakpoints[0] <= min(x)
@@ -1336,7 +1417,7 @@ class TestHistogram:
         monkeypatch.setattr(
             khalib_main.kh, "read_analysis_results_file", read_report_at_float_limit
         )
-        histogram = Histogram.from_data([0.5, 0.5], method="eq-width")
+        histogram = Histogram.from_data([0.5, 0.5], method="khiops")
         lower, upper = histogram.breakpoints
         assert np.isfinite([lower, upper]).all()
         assert lower < upper == value
