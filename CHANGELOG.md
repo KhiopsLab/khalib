@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Add beta-calibrated V-ECE to `calibration_error` via `correction="v-ece-beta"`.
+
+### Changed
+
+- Rename the default `calibration_error` correction from `v-ece` to `v-ece-khalib`.
+
 ## [0.8]
 
 ### Added

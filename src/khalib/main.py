@@ -19,7 +19,9 @@ from khiops.core.internals.runner import KhiopsLocalRunner
 from khiops.sklearn import KhiopsClassifier
 from matplotlib import pyplot as plt
 from matplotlib.ticker import LogLocator
+from scipy.optimize import minimize
 from scipy.sparse import issparse
+from scipy.special import expit
 from sklearn.base import BaseEstimator, ClassifierMixin, MetaEstimatorMixin, clone
 from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import KFold, train_test_split
@@ -917,16 +919,15 @@ def calibration_error(
     max_bins: int = 0,
     multi_class_method: str = "top-label",
     *,
-    correction: str = "v-ece",
+    correction: str = "v-ece-khalib",
     n_splits: int = 5,
     random_state=0,
 ):
-    r"""Estimates calibration error via binning.
+    r"""Estimates calibration error with in-sample or cross-fitted methods.
 
-    By default, uses cross-validated V-ECE with ``method="label-bin"``. Set
-    ``correction="none"`` to use the in-sample ECE estimators. The default binning
-    method ``"khiops"`` builds a regularized histogram with pure target
-    distributions per bin.
+    By default, uses cross-validated histogram-based V-ECE with
+    ``method="label-bin"``. Set ``correction="v-ece-beta"`` for beta-calibrated
+    V-ECE or ``correction="none"`` for the in-sample ECE estimators.
 
     Parameters
     ----------
@@ -940,8 +941,9 @@ def calibration_error(
     y : array-like of shape (n_samples,) or (n_samples, 1)
         Target class labels.
     method : {"label-bin", "bin"}, default="label-bin"
-        ECE estimation method. With ``correction="v-ece"``, selects either a
+        ECE estimation method. With ``correction="v-ece-khalib"``, selects either a
         sample-wise label-bin direction or a uniform bin-level direction.
+        Beta-calibrated V-ECE only supports ``"label-bin"``.
     multi_class_method : {"top-label", "classwise"}, default="top-label"
         Multiclass ECE estimation method:
 
@@ -960,16 +962,18 @@ def calibration_error(
         - "eq-width": Equal-width bins.
 
         For "eq-freq" and "eq-width", ``y`` does not affect bin boundaries.
+        Ignored by beta-calibrated V-ECE.
     max_bins : int, default=0
         Upper bound on the number of bins; fewer bins are created when the data
         or regularization supports fewer splits. ``0`` means:
 
         - For "khiops": no limit on the number of bins.
         - For "eq-freq" or "eq-width": a maximum of 10 bins.
-    correction : {"none", "v-ece"}, default="v-ece"
-        Selects the in-sample ECE estimator (``"none"``) or the cross-fitted
-        V-ECE heuristic (``"v-ece"``), which estimates directions from
-        fold-specific training histograms.
+
+        Validated but otherwise ignored by beta-calibrated V-ECE.
+    correction : {"none", "v-ece-khalib", "v-ece-beta"}, default="v-ece-khalib"
+        Selects the in-sample ECE estimator or cross-fitted V-ECE, with directions
+        estimated from fold-specific training histograms or beta calibration.
     n_splits : int, default=5
         Number of shuffled, unstratified folds used by V-ECE.
     random_state : int, RandomState instance or None, default=0
@@ -982,6 +986,8 @@ def calibration_error(
         requirements described in Notes.
     TypeError
         ``random_state`` is a boolean.
+    RuntimeError
+        Beta calibration optimization fails.
 
     Notes
     -----
@@ -989,7 +995,7 @@ def calibration_error(
 
     Top-label ECE requires both correct and incorrect predictions, and classwise
     ECE requires both positive and negative examples per class. With
-    ``correction="v-ece"``, scores must lie in [0, 1], ``multi_class_method``
+    either V-ECE correction, scores must lie in [0, 1], ``multi_class_method``
     must be ``"top-label"``, and ``n_splits`` must be an integer in
     ``[2, n_samples]``. See :ref:`input-requirements` for common score, label,
     and option rules.
@@ -1037,8 +1043,8 @@ def calibration_error(
 
     .. rubric:: Cross-validated V-ECE
 
-    The cross-validated **V-ECE** variant [BBBJH26]_ estimates directions from
-    fold-specific training histograms. For fold :math:`m`, let :math:`\mathcal{F}_m`
+    Histogram-based **V-ECE** [BBBJH26]_ estimates directions from fold-specific
+    training histograms. For fold :math:`m`, let :math:`\mathcal{F}_m`
     denote its held-out samples, and let :math:`\bar{y}_{i,-m}` and
     :math:`\bar{s}_{i,-m}` be the training-complement label and score means in bin
     :math:`B_i` of that fold's histogram.
@@ -1063,18 +1069,32 @@ def calibration_error(
 
     The direction is zero for an empty training bin.
 
-    Cross-fitting makes the signed projection unbiased before zero clipping
-    [BBBJH26]_. Evaluating both directions and residuals on the full sample
-    without fold splitting recovers the in-sample estimators.
+    Beta-calibrated V-ECE fits :math:`g_{-m}(p)=\operatorname{sigmoid}(a\log(p)
+    - b\log(1-p)+c)` on each training complement, minimizing binary log loss
+    summed over the training samples plus :math:`(a^2+b^2)/2`. Scores are
+    clipped to :math:`[10^{-15}, 1-10^{-15}]` for fitting and prediction. A
+    single-class training complement predicts its constant class probability.
+    With :math:`g_{-m}(s_n)` evaluated using the clipped score, the estimator is:
+
+    .. math::
+        \text{V-ECE}_{\text{beta}} = \max\left(0, \frac{1}{N}
+        \sum_m \sum_{n \in \mathcal{F}_m}
+        \operatorname{sign}(s_n-g_{-m}(s_n))(s_n-y_n)\right),
+
+    where :math:`s_n` outside :math:`g_{-m}` is the original, unclipped score.
+
+    Cross-fitting makes the signed projection unbiased for the fitted direction
+    before zero clipping [BBBJH26]_. Evaluating histogram directions and residuals
+    on the full sample without fold splitting recovers the in-sample estimators.
 
     .. rubric:: Default parameters
 
     The default configuration is **V-ECE** with **label-bin** error estimation and
     **khiops** binning:
 
-    - **V-ECE** has an unbiased signed estimate before zero clipping and is more
-      accurate when CE is small, where in-sample estimators perform poorly. The
-      trade-off is lower accuracy overall and greater computational cost.
+    - **V-ECE** estimates the signed projection without in-sample bias before
+      zero clipping. It can be more accurate when CE is small, where in-sample
+      estimators perform poorly, at the cost of greater computation.
     - **label-bin** is exact when the conditional probability
       :math:`\mathbb{P}\left[ Y = 1 | S = s\right]` is piecewise constant in
       :math:`s`. The **bin** method is systematically biased in this case.
@@ -1082,9 +1102,12 @@ def calibration_error(
       converges to the ground truth as the sample size grows.
     """
     # Validate estimation methods before computing histogram statistics
-    if correction not in ("none", "v-ece"):
-        raise ValueError(f"'correction' must be 'none' or 'v-ece'. Got {correction!r}.")
-    if correction == "v-ece":
+    if correction not in ("none", "v-ece-khalib", "v-ece-beta"):
+        raise ValueError(
+            "'correction' must be 'none', 'v-ece-khalib' or 'v-ece-beta'. "
+            f"Got {correction!r}."
+        )
+    if correction != "none":
         if isinstance(n_splits, (bool, np.bool_)) or not isinstance(
             n_splits, (int, np.integer)
         ):
@@ -1096,6 +1119,8 @@ def calibration_error(
     max_bins = _validate_max_bins(max_bins)
     if method not in ("label-bin", "bin"):
         raise ValueError(f"'method' must be 'label-bin' or 'bin'. Got {method!r}.")
+    if correction == "v-ece-beta" and method != "label-bin":
+        raise ValueError("'method' must be 'label-bin' with beta-calibrated V-ECE.")
     if multi_class_method not in ("top-label", "classwise"):
         raise ValueError(
             "'multi_class_method' must be 'top-label' or 'classwise'. "
@@ -1113,9 +1138,9 @@ def calibration_error(
         )
     check_consistent_length(y_scores, y)
     _check_no_infinite_values(y_scores, "y_scores")
-    if correction == "v-ece" and (np.any(y_scores < 0) or np.any(y_scores > 1)):
+    if correction != "none" and (np.any(y_scores < 0) or np.any(y_scores > 1)):
         raise ValueError("'y_scores' must contain values in [0, 1] with V-ECE.")
-    if correction == "v-ece" and n_splits > len(y):
+    if correction != "none" and n_splits > len(y):
         raise ValueError(
             f"'n_splits' must not exceed the number of samples ({len(y)})."
         )
@@ -1128,10 +1153,11 @@ def calibration_error(
                 "Binary ECE requires exactly two distinct target labels in 'y'."
             )
         binary_y = LabelEncoder().fit_transform(y)
-        if correction == "v-ece":
+        if correction != "none":
             return _binary_v_ece(
                 binary_scores,
                 binary_y,
+                correction=correction,
                 method=method,
                 histogram_method=histogram_method,
                 max_bins=max_bins,
@@ -1147,7 +1173,7 @@ def calibration_error(
         )
     # 2-D array with > 2 columns: Multi-class ECE
     else:
-        if correction == "v-ece" and multi_class_method == "classwise":
+        if correction != "none" and multi_class_method == "classwise":
             raise ValueError("'multi_class_method' must be 'top-label' with V-ECE.")
         le = LabelEncoder().fit(y)
         if len(le.classes_) != y_scores.shape[1]:
@@ -1164,10 +1190,11 @@ def calibration_error(
                 raise ValueError(
                     "Top-label ECE requires both correct and incorrect predictions."
                 )
-            if correction == "v-ece":
+            if correction != "none":
                 return _binary_v_ece(
                     y_pred_scores,
                     y_preds,
+                    correction=correction,
                     method=method,
                     histogram_method=histogram_method,
                     max_bins=max_bins,
@@ -1256,16 +1283,51 @@ def _bin_directions(
     return directions, label_means
 
 
+def _beta_directions(fit_scores, fit_y, eval_scores):
+    """Computes directions from beta calibration fitted on the training data."""
+    if np.unique(fit_y).size == 1:
+        return np.sign(eval_scores - fit_y[0])
+
+    def features(scores):
+        scores = np.clip(scores, 1e-15, 1 - 1e-15)
+        return np.column_stack(
+            (np.log(scores), -np.log1p(-scores), np.ones(len(scores)))
+        )
+
+    # Fit regularized beta calibration in logit space
+    fit_features = features(fit_scores)
+
+    def loss_and_gradient(params):
+        logits = fit_features @ params
+        loss = np.sum(np.logaddexp(0, (1 - 2 * fit_y) * logits))
+        loss += np.dot(params[:2], params[:2]) / 2
+        gradient = fit_features.T @ (expit(logits) - fit_y)
+        gradient[:2] += params[:2]
+        return loss, gradient
+
+    result = minimize(
+        loss_and_gradient,
+        [1.0, 1.0, 0.0],
+        jac=True,
+        method="L-BFGS-B",
+        options={"maxiter": 1000},
+    )
+    if not result.success:
+        raise RuntimeError(f"Beta calibration optimization failed: {result.message}")
+    return np.sign(eval_scores - expit(features(eval_scores) @ result.x))
+
+
 def _binary_v_ece(
     y_scores,
     y,
+    correction: str,
     method: str,
     histogram_method: str,
     max_bins: int,
     n_splits: int,
     random_state,
 ):
-    """Estimates binary V-ECE from cross-fitted histogram directions."""
+    """Estimates binary V-ECE from cross-fitted directions."""
     y_scores = np.asarray(y_scores, dtype=float)
     y = np.asarray(y, dtype=np.int8)
     splitter = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
@@ -1274,14 +1336,19 @@ def _binary_v_ece(
     # Project held-out residuals on directions learned from the training complement
     for train_indexes, eval_indexes in splitter.split(y_scores):
         eval_scores = y_scores[eval_indexes]
-        directions, _ = _bin_directions(
-            y_scores[train_indexes],
-            y[train_indexes],
-            eval_scores,
-            method,
-            histogram_method,
-            max_bins,
-        )
+        if correction == "v-ece-beta":
+            directions = _beta_directions(
+                y_scores[train_indexes], y[train_indexes], eval_scores
+            )
+        else:
+            directions, _ = _bin_directions(
+                y_scores[train_indexes],
+                y[train_indexes],
+                eval_scores,
+                method,
+                histogram_method,
+                max_bins,
+            )
         signed_projection += np.dot(directions, eval_scores - y[eval_indexes])
 
     return max(0.0, float(signed_projection / len(y)))
