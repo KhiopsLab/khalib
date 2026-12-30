@@ -144,6 +144,9 @@ _ = khalib.build_reliability_diagram(calib_hist_y_test_scores, y_test)
 # ### Results with `method="khiops"`
 #
 # Use one probability per bin and compare with the same raw test scores.
+# The calibrated score distribution consists of point masses (Dirac deltas), so we
+# also pass `method="khiops"` to the reliability diagram to use the finest histogram
+# for point-mass detection.
 
 # %%
 calib_step_y_test_scores = khalib.calibrate_binary(
@@ -160,4 +163,4 @@ print(
     f"ROC AUC (raw -> calibrated): {auc_test:.4f} -> "
     f"{calib_step_auc_test:.4f} (change: {calib_step_auc_test - auc_test:+.4f})"
 )
-_ = khalib.build_reliability_diagram(calib_step_y_test_scores, y_test)
+_ = khalib.build_reliability_diagram(calib_step_y_test_scores, y_test, method="khiops")

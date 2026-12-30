@@ -2283,8 +2283,9 @@ def build_reliability_diagram(
         fig.subplots_adjust(hspace=0)
         fig.suptitle("Reliability Diagram")
 
-        # Build an unsupervised histogram and identify Dirac masses
-        uhist_y_scores = Histogram.from_data(y_scores, use_finest=False)
+        # Staircase plots use the finest histogram; linear plots use the
+        # interpretable histogram for both Dirac detection and density bars.
+        uhist_y_scores = Histogram.from_data(y_scores, use_finest=method == "khiops")
         dirac_indexes = compute_dirac_indexes(uhist_y_scores, dirac_threshold)
 
         # Compute the supervised score histogram
@@ -2361,8 +2362,9 @@ def build_reliability_diagram(
             axs["reliability_diagram"].set_ylabel("Positive Class Probability")
             axs["reliability_diagram"].grid(color="gainsboro")
 
-            # Recompute the density using the most interpretable histogram
-            uhist_y_scores = Histogram.from_data(y_scores)
+            # Use interpretable bins for the staircase density plot.
+            if method == "khiops":
+                uhist_y_scores = Histogram.from_data(y_scores, use_finest=False)
 
             # Plot the density
             populated_bins = [

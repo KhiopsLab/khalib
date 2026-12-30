@@ -3314,27 +3314,31 @@ class TestReliabilityDiagram:
         def build_histogram(x, y=None, use_finest=False):
             if y is not None:
                 return supervised
-            assert use_finest is False
+            calls.append(use_finest)
             return dirac if use_dirac else density
 
         use_dirac = False
+        calls = []
 
         def select_dirac(value):
             nonlocal use_dirac
             use_dirac = value
 
         monkeypatch.setattr(Histogram, "from_data", build_histogram)
-        return scores, labels, supervised, select_dirac
+        return scores, labels, supervised, select_dirac, calls
 
     @pytest.mark.parametrize(
-        ("options", "expected_x", "force_edges", "expected_y"),
+        ("options", "expected_x", "force_edges", "expected_y", "expected_fits"),
         [
-            pytest.param({}, [0.0, 0.2, 0.8, 1.0], True, None, id="default-linear"),
+            pytest.param(
+                {}, [0.0, 0.2, 0.8, 1.0], True, None, [False], id="default-linear"
+            ),
             pytest.param(
                 {"method": "khiops-linear", "force_edges": True},
                 [0.0, 0.2, 0.8, 1.0],
                 True,
                 None,
+                [False],
                 id="explicit-forced-edges",
             ),
             pytest.param(
@@ -3342,6 +3346,7 @@ class TestReliabilityDiagram:
                 [0.0, 0.2, 0.8, 1.0],
                 False,
                 None,
+                [False],
                 id="flat-tails",
             ),
             pytest.param(
@@ -3349,6 +3354,7 @@ class TestReliabilityDiagram:
                 [0.0, 0.5, 0.5, 1.0],
                 None,
                 [1 / 3, 1 / 3, 1.0, 1.0],
+                [True, False],
                 id="staircase",
             ),
             pytest.param(
@@ -3356,16 +3362,24 @@ class TestReliabilityDiagram:
                 [0.0, 0.5, 0.5, 1.0],
                 None,
                 [1 / 3, 1 / 3, 1.0, 1.0],
+                [True, False],
                 id="staircase-ignores-force-edges",
             ),
         ],
     )
     def test_plots_selected_calibration_curve(
-        self, diagram_histograms, options, expected_x, force_edges, expected_y
+        self,
+        diagram_histograms,
+        options,
+        expected_x,
+        force_edges,
+        expected_y,
+        expected_fits,
     ):
-        scores, labels, histogram, _ = diagram_histograms
+        scores, labels, histogram, _, calls = diagram_histograms
         figure, axes = build_reliability_diagram(scores, labels, **options)
         try:
+            assert calls == expected_fits
             line = axes["reliability_diagram"].lines[0]
             np.testing.assert_allclose(line.get_xdata(), expected_x)
             if expected_y is None:
@@ -3395,7 +3409,7 @@ class TestReliabilityDiagram:
     def test_dirac_points_use_selected_calibration(
         self, diagram_histograms, method, force_edges
     ):
-        scores, labels, histogram, select_dirac = diagram_histograms
+        scores, labels, histogram, select_dirac, calls = diagram_histograms
         select_dirac(True)
         figure, axes = build_reliability_diagram(
             scores,
@@ -3405,6 +3419,7 @@ class TestReliabilityDiagram:
             force_edges=force_edges,
         )
         try:
+            assert calls == [method == "khiops"]
             points = axes["reliability_diagram"].collections[0].get_offsets()
             np.testing.assert_allclose(points[:, 0], [0.205, 0.805])
             expected = calibrate_binary(
@@ -3442,7 +3457,7 @@ class TestReliabilityDiagram:
             build_reliability_diagram([0.1, 0.9], [0, 1], force_edges=force_edges)
 
     def test_closes_figure_when_linear_fit_fails(self, monkeypatch, diagram_histograms):
-        scores, labels, _, _ = diagram_histograms
+        scores, labels, _, _, _ = diagram_histograms
         previous_figures = set(plt.get_fignums())
         error = RuntimeError("Linear fit failed")
 
@@ -3455,7 +3470,7 @@ class TestReliabilityDiagram:
         assert exc.value is error
         assert set(plt.get_fignums()) == previous_figures
 
-    @pytest.mark.parametrize("failure_call", [1, 2, 3])
+    @pytest.mark.parametrize("failure_call", [1, 2])
     def test_closes_figure_when_histogram_construction_fails(
         self, monkeypatch, failure_call, y_scores_fixtures, y_fixtures
     ):
