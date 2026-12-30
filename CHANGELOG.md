@@ -4,7 +4,7 @@
 
 ### Added
 
-- Add beta-calibrated V-ECE to `calibration_error` via `correction="v-ece-beta"`.
+- Add plug-in calibration error estimation to `calibration_error`, including cross-fitting.
 - Add piecewise-linear calibration through bin mean scores, preserving the calibration-sample
   positive rate: `KhalibClassifier` and `calibrate_binary` both use `method="khiops-linear"`.
 - Add `force_edges` to `KhalibClassifier` and `calibrate_binary` to map scores 0 and 1 to
@@ -15,9 +15,19 @@
 - Add per-bin score statistics to `Histogram`: `score_means`, `score_ranges`,
   `score_lower_moments`, and `score_upper_moments`.
 
+### Removed
+
+- Remove beta calibration from `calibration_error`.
+
 ### Changed
 
-- Rename the default `calibration_error` correction from `v-ece` to `v-ece-khalib`.
+- Fall back to staircase calibration when linear fitting fails in `calibrate_binary`, first
+  retrying without pinned edges if requested. Each fallback emits a warning.
+- Replace `histogram_method`, `correction`, and `method` in `calibration_error` with
+  `calibrator`, `estimator`, and `granularity`; optional arguments are keyword-only.
+- Use linear Khiops calibration by default in `calibration_error`; pass
+  `calibrator="khiops"` for the previous piecewise-constant calibration.
+- Require calibration error scores to be in [0, 1] for all estimators.
 - Use linear calibration by default in `KhalibClassifier` and `calibrate_binary`. Pass
   `method="khiops"` for the previous piecewise-constant calibration.
 - Use linear calibration by default in `build_reliability_diagram`; pass `method="khiops"`

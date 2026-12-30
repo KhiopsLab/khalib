@@ -21,7 +21,6 @@ from matplotlib import pyplot as plt
 from matplotlib.ticker import LogLocator
 from scipy.optimize import LinearConstraint, minimize
 from scipy.sparse import issparse
-from scipy.special import expit
 from sklearn.base import BaseEstimator, ClassifierMixin, MetaEstimatorMixin, clone
 from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import KFold, train_test_split
@@ -374,6 +373,14 @@ def _check_calibration_method(method):
         raise ValueError(f"method must be in {methods}. It is '{method}'")
 
 
+class _LinearCalibrationInfeasibleError(ValueError):
+    """The linear calibration constraints have no solution."""
+
+
+class _LinearCalibrationOptimizationError(RuntimeError):
+    """The linear calibration optimizer failed to find a valid solution."""
+
+
 def _fit_linear_curve(histogram, force_edges):
     """Fits a piecewise-linear positive-class calibration curve.
 
@@ -452,7 +459,7 @@ def _fit_linear_curve(histogram, force_edges):
         lowest = mean_weights[-1]
         highest = lowest + mean_weights[free].sum()
         if not lowest - 1e-9 <= positive_rate <= highest + 1e-9:
-            raise ValueError(
+            raise _LinearCalibrationInfeasibleError(
                 "Cannot force the calibration edges: the positive rate "
                 f"{positive_rate:.6g} is outside the reachable mean range "
                 f"[{lowest:.6g}, {highest:.6g}]."
@@ -485,14 +492,16 @@ def _fit_linear_curve(histogram, force_edges):
         options={"ftol": 1e-12, "maxiter": 1000},
     )
     if not result.success:
-        raise RuntimeError(f"Linear calibration optimization failed: {result.message}")
+        raise _LinearCalibrationOptimizationError(
+            f"Linear calibration optimization failed: {result.message}"
+        )
     probas = result.x
     if (
         not np.isfinite(probas).all()
         or np.any((probas < -1e-9) | (probas > 1 + 1e-9))
         or abs(free_mean_weights @ probas - free_rate) > 1e-9
     ):
-        raise RuntimeError(
+        raise _LinearCalibrationOptimizationError(
             "Linear calibration optimization violated its probability or "
             "positive-rate constraints."
         )
@@ -1253,220 +1262,187 @@ class Histogram:
 def calibration_error(
     y_scores,
     y,
-    method: str = "label-bin",
-    histogram_method: str = "khiops",
-    max_bins: int = 0,
-    multi_class_method: str = "top-label",
     *,
-    correction: str = "v-ece-khalib",
+    calibrator: str = "khiops-linear",
+    estimator: str = "v-ece",
+    granularity: str = "sample",
     n_splits: int = 5,
+    multi_class_method: str = "top-label",
+    max_bins: int = 0,
     random_state=0,
 ):
-    r"""Estimates calibration error with in-sample or cross-fitted methods.
+    r"""Estimate calibration error using fitted calibrators.
 
-    By default, uses cross-validated histogram-based V-ECE with
-    ``method="label-bin"``. Set ``correction="v-ece-beta"`` for beta-calibrated
-    V-ECE or ``correction="none"`` for the in-sample ECE estimators.
+    The default is sample-level, cross-fitted V-ECE with linear Khiops calibration.
 
     Parameters
     ----------
     y_scores : array-like of shape (n_samples,) or (n_samples, n_classes)
-        Scores or probabilities. For binary ECE, the positive class is the second
-        distinct label in sorted order; for two-column binary scores, column 1
-        contains scores for that class, and single-column binary scores are also
-        accepted. For multiclass scores, columns correspond to the numerical or
-        lexicographical order of the labels in ``y``, with every class present in
-        ``y``.
+        Probabilities in [0, 1]. Binary inputs may also have one or two columns;
+        the last column represents the second label in sorted order. Multiclass
+        columns correspond to the sorted labels in ``y``.
     y : array-like of shape (n_samples,) or (n_samples, 1)
-        Target class labels.
-    method : {"label-bin", "bin"}, default="label-bin"
-        ECE estimation method. With ``correction="v-ece-khalib"``, selects either a
-        sample-wise label-bin direction or a uniform bin-level direction.
-        Beta-calibrated V-ECE only supports ``"label-bin"``.
-    multi_class_method : {"top-label", "classwise"}, default="top-label"
-        Multiclass ECE estimation method:
-
-        - "top-label": Estimates ECE on the predicted-class confidence scores.
-          Ties select the first maximal score column.
-        - "classwise": Estimates one-vs-rest ECE per class and averages them
-          weighted by class prevalence in ``y``.
-    histogram_method : {"khiops", "eq-freq", "eq-width"}, default="khiops"
-        Histogram method:
-
-        - "khiops": Non-parametric regularized histogram method (MODL) that
-          partitions scores so the target distribution is constant within each bin.
-        - "eq-freq": Equal-frequency quantile bins, with boundaries midway
-          between adjacent distinct scores. Tied scores stay in the same bin, so
-          bin counts can differ.
-        - "eq-width": Equal-width bins.
-
-        For "eq-freq" and "eq-width", ``y`` does not affect bin boundaries.
-        Ignored by beta-calibrated V-ECE.
-    max_bins : int, default=0
-        Upper bound on the number of bins; fewer bins are created when the data
-        or regularization supports fewer splits. ``0`` means:
-
-        - For "khiops": no limit on the number of bins.
-        - For "eq-freq" or "eq-width": a maximum of 10 bins.
-
-        Validated but otherwise ignored by beta-calibrated V-ECE.
-    correction : {"none", "v-ece-khalib", "v-ece-beta"}, default="v-ece-khalib"
-        Selects the in-sample ECE estimator or cross-fitted V-ECE, with directions
-        estimated from fold-specific training histograms or beta calibration.
+        Target labels. Binary inputs require two distinct labels; all multiclass
+        score columns must have a corresponding label in ``y``. Top-label
+        estimation requires both correct and incorrect predictions.
+    calibrator : str, default="khiops-linear"
+        Calibration function estimated on the fitting data: ``"khiops-linear"``,
+        ``"khiops"``, ``"eq-freq"``, or ``"eq-width"``.
+        ``"khiops"`` and the equal-bin methods are piecewise constant;
+        ``"khiops-linear"`` uses `calibrate_binary` with its default edge
+        constraints. Equal-frequency bins keep tied scores together, whereas
+        equal-width bins have uniform widths.
+    estimator : {"plugin", "v-ece"}, default="v-ece"
+        Use fitted calibration probabilities directly, or use them to estimate
+        variational directions applied to held-out residuals [BBBJH26]_.
+    granularity : {"sample", "bin"}, default="sample"
+        Compare scores individually, or aggregate within fitted histogram bins.
+        Bin granularity is not available for linear calibration.
     n_splits : int, default=5
-        Number of shuffled, unstratified folds used by V-ECE.
+        Number of shuffled, unstratified folds. With ``1``, fit and evaluate on
+        the full sample; this is supported only for the plug-in estimator.
     random_state : int, RandomState instance or None, default=0
-        Random seed used to shuffle V-ECE folds.
+        Random seed used to shuffle folds; ignored when ``n_splits=1``.
+    multi_class_method : {"top-label", "classwise"}, default="top-label"
+        For multiclass inputs, estimate error on predicted-class confidence and
+        correctness, or average one-vs-rest errors weighted by class prevalence.
+    max_bins : int, default=0
+        Maximum number of bins. Zero means no limit for Khiops and 10 bins for
+        equal-frequency and equal-width methods. Must be zero for linear
+        calibration.
+    Returns
+    -------
+    float
+        Estimated calibration error.
 
     Raises
     ------
     ValueError
-        If inputs violate the :ref:`input-requirements` or the input
-        requirements described in Notes.
+        If an option is invalid, scores are outside [0, 1], labels and score
+        columns are inconsistent, or the data do not meet the estimator's
+        requirements.
     TypeError
-        ``random_state`` is a boolean.
+        If ``random_state`` is a boolean.
     RuntimeError
-        Beta calibration optimization fails.
+        If linear calibration optimization fails.
 
     Notes
     -----
     .. rubric:: Input requirements
 
-    Top-label ECE requires both correct and incorrect predictions, and classwise
-    ECE requires both positive and negative examples per class. With
-    either V-ECE correction, scores must lie in [0, 1], ``multi_class_method``
-    must be ``"top-label"``, and ``n_splits`` must be an integer in
-    ``[2, n_samples]``. See :ref:`input-requirements` for common score, label,
-    and option rules.
+    Scores must be probabilities in :math:`[0, 1]`. Binary inputs require
+    exactly two distinct target labels; for two-column binary scores, the last
+    column represents the second label in sorted order. Multiclass score columns
+    must correspond to the sorted labels in ``y``. Top-label estimation requires
+    both correct and incorrect predictions. ``n_splits`` must not exceed the
+    number of samples; V-ECE requires at least two splits. Bin granularity is
+    available only for histogram calibrators, and ``max_bins`` must be zero for
+    linear calibration.
 
-    .. rubric:: In-sample ECE
+    .. rubric:: Plug-in estimators
 
-    The in-sample estimators described in [RCSM22]_ approximate the theoretical
-    calibration error:
-
-    .. math::
-        \mathbb{E}\left[ \left| \mathbb{P}\left[ Y = 1 | S \right] - S  \right| \right]
-
-    where :math:`(S, Y)` is a random vector in
-    :math:`[0, 1] \times \lbrace{0, 1\rbrace}`, :math:`S` represents the
-    normalized classifier score, and :math:`Y` is the target.
-
-    Let :math:`\lbrace {B_i} \rbrace _{i=1}^I` be a binning of :math:`[0,1]` and
-    :math:`\lbrace (s_n, y_n) \rbrace_{n=1}^N` be a sample drawn from :math:`(S, Y)`.
-
-    The **label-bin** ECE estimator is:
+    The estimators described in [RCSM22]_ approximate the expected calibration
+    error
 
     .. math::
-        \text{ECE}_{\text{lb}} = \frac{1}{N} \sum_{n=1}^N \sum_{i = 1}^I
-           \mathbb{1}_{s_n \in B_i} \left| s_n - \bar{y_i} \right|
+        \mathbb{E}\left[\left|\mathbb{P}[Y=1 \mid S]-S\right|\right],
 
-    where :math:`\bar{y_i}` is the sample mean of :math:`Y` in bin :math:`B_i`:
-
-    .. math::
-        \frac{\sum_{n=1}^N \mathbb{1}_{s_n \in B_i} \cdot y_n}{|B_i|}.
-
-    The **bin** ECE estimator is:
-
-    .. math::
-        \text{ECE}_{\text{bin}} = \sum_{i = 1}^I
-           \frac{\left| B_i \right| }{N} \left| \bar{s_i} - \bar{y_i} \right|
-
-    where :math:`\bar{y_i}` is as above, and :math:`\bar{s_i}` is the sample
-    mean of :math:`S` in bin :math:`B_i`:
+    where :math:`(S,Y)` is a random vector in
+    :math:`[0,1]\times\{0,1\}`. For each fold, a calibrator :math:`g` is fitted
+    on the training data. At sample granularity, the plug-in estimator is the
+    mean of :math:`|s_n-g(s_n)|` over held-out samples. At bin granularity,
+    held-out scores and fitted probabilities are aggregated within each
+    histogram bin before taking the absolute difference; this estimator is a
+    lower bound on the sample-granularity estimator for a fixed binning.
+    Fold-level plug-in errors are averaged equally, even when fold sizes differ.
+    With ``n_splits=1``, the same procedure fits and evaluates on the full
+    sample. Writing :math:`\mathcal{F}_m` for fold :math:`m`'s held-out samples
+    and :math:`g_{-m}` for its fitted calibrator, the sample-granularity
+    estimator is
 
     .. math::
-        \frac{\sum_{n=1}^N \mathbb{1}_{s_n \in B_i} \cdot s_n}{|B_i|}.
+        \frac{1}{M}\sum_{m=1}^M\frac{1}{|\mathcal{F}_m|}
+        \sum_{n\in\mathcal{F}_m}|s_n-g_{-m}(s_n)|.
 
-    The **bin** estimator is a lower bound on the true ECE for any binning, and a
-    lower bound on the **label-bin** estimator for a fixed binning.
-
-    .. rubric:: Cross-validated V-ECE
-
-    Histogram-based **V-ECE** [BBBJH26]_ estimates directions from fold-specific
-    training histograms. For fold :math:`m`, let :math:`\mathcal{F}_m`
-    denote its held-out samples, and let :math:`\bar{y}_{i,-m}` and
-    :math:`\bar{s}_{i,-m}` be the training-complement label and score means in bin
-    :math:`B_i` of that fold's histogram.
-
-    The **label-bin** V-ECE compares each held-out score with its training-bin label
-    mean:
+    For bin granularity, let :math:`B_{i,-m}` denote the fitted histogram bins:
 
     .. math::
-        \text{V-ECE}_{\text{lb}} = \max\left(0, \frac{1}{N}
-        \sum_m \sum_{n \in \mathcal{F}_m}
-        \sum_{i=1}^{I_{-m}} \mathbb{1}_{s_n \in B_i}
-        \operatorname{sign}(s_n-\bar{y}_{i,-m})(s_n-y_n)\right).
+        \frac{1}{M}\sum_{m=1}^M\frac{1}{|\mathcal{F}_m|}
+        \sum_i\left|\sum_{\substack{n\in\mathcal{F}_m\\s_n\in B_{i,-m}}}
+        (s_n-g_{-m}(s_n))\right|.
 
-    The **bin** V-ECE applies the direction from the training-bin mean score and
-    label to every held-out sample in the bin:
+    .. rubric:: Cross-fitted V-ECE
 
-    .. math::
-        \text{V-ECE}_{\text{bin}} = \max\left(0, \frac{1}{N}
-        \sum_m \sum_{n \in \mathcal{F}_m}
-        \sum_{i=1}^{I_{-m}} \mathbb{1}_{s_n \in B_i}
-        \operatorname{sign}(\bar{s}_{i,-m}-\bar{y}_{i,-m})(s_n-y_n)\right).
-
-    The direction is zero for an empty training bin.
-
-    Beta-calibrated V-ECE fits :math:`g_{-m}(p)=\operatorname{sigmoid}(a\log(p)
-    - b\log(1-p)+c)` on each training complement, minimizing binary log loss
-    summed over the training samples plus :math:`(a^2+b^2)/2`. Scores are
-    clipped to :math:`[10^{-15}, 1-10^{-15}]` for fitting and prediction. A
-    single-class training complement predicts its constant class probability.
-    With :math:`g_{-m}(s_n)` evaluated using the clipped score, the estimator is:
+    V-ECE [BBBJH26]_ estimates directions on each training fold and applies
+    them to the signed residuals :math:`s_n-y_n` on its held-out fold. At sample
+    granularity the direction is
+    :math:`\operatorname{sign}(s_n-g_{-m}(s_n))`. At bin granularity it is the
+    sign of the difference between the training-bin mean score and mean label.
+    For an empty training bin the direction is zero. The estimator is
 
     .. math::
-        \text{V-ECE}_{\text{beta}} = \max\left(0, \frac{1}{N}
-        \sum_m \sum_{n \in \mathcal{F}_m}
-        \operatorname{sign}(s_n-g_{-m}(s_n))(s_n-y_n)\right),
+        \max\left(0,\frac{1}{N}\sum_m\sum_{n\in\mathcal{F}_m}
+        d_{mn}(s_n-y_n)\right),
 
-    where :math:`s_n` outside :math:`g_{-m}` is the original, unclipped score.
+    where :math:`N` is the total sample count and :math:`d_{mn}` is the
+    direction for sample :math:`n` in fold :math:`m`. V-ECE requires at least
+    two folds.
 
-    Cross-fitting makes the signed projection unbiased for the fitted direction
-    before zero clipping [BBBJH26]_. Evaluating histogram directions and residuals
-    on the full sample without fold splitting recovers the in-sample estimators.
+    Beta calibration fits
+    :math:`g(p)=\operatorname{sigmoid}(a\log(p)-b\log(1-p)+c)` by minimizing
+    summed binary log loss plus :math:`(a^2+b^2)/2`. Scores are clipped to
+    :math:`[10^{-15},1-10^{-15}]` for fitting and prediction; the original
+    scores are used to compute the error.
 
-    .. rubric:: Default parameters
+    Equal-width plug-in histograms interpolate probabilities at empty-bin
+    centers from the nearest nonempty bins. Scores outside fitted histogram
+    endpoints use the nearest end bin. For plug-in estimation, a single-class
+    fitting fold predicts its class probability everywhere.
 
-    The default configuration is **V-ECE** with **label-bin** error estimation and
-    **khiops** binning:
+    Cross-fitting does not correct leakage from training the original
+    classifier on the evaluated labels. The V-ECE signed projection is
+    unbiased for its fitted direction under the required independence
+    assumptions before clipping at zero; clipping can introduce bias. Both
+    estimators depend on the selected calibrator.
 
-    - **V-ECE** estimates the signed projection without in-sample bias before
-      zero clipping. It can be more accurate when CE is small, where in-sample
-      estimators perform poorly, at the cost of greater computation.
-    - **label-bin** is exact when the conditional probability
-      :math:`\mathbb{P}\left[ Y = 1 | S = s\right]` is piecewise constant in
-      :math:`s`. The **bin** method is systematically biased in this case.
-    - **khiops** binning produces a conditional-probability estimate that
-      converges to the ground truth as the sample size grows.
+    Examples
+    --------
+    Standard in-sample ECE with 15 equal-width bins:
+
+    >>> calibration_error([0.1, 0.9], [0, 1], calibrator="eq-width",
+    ...                   estimator="plugin", granularity="bin", n_splits=1,
+    ...                   max_bins=15)  # doctest: +ELLIPSIS
+    0.1...
     """
-    # Validate estimation methods before computing histogram statistics
-    if correction not in ("none", "v-ece-khalib", "v-ece-beta"):
-        raise ValueError(
-            "'correction' must be 'none', 'v-ece-khalib' or 'v-ece-beta'. "
-            f"Got {correction!r}."
-        )
-    if correction != "none":
-        if isinstance(n_splits, (bool, np.bool_)) or not isinstance(
-            n_splits, (int, np.integer)
-        ):
-            raise ValueError("'n_splits' must be an integer of at least 2.")
-        if n_splits < 2:
-            raise ValueError(f"'n_splits' must be at least 2. It is {n_splits}.")
-        if isinstance(random_state, (bool, np.bool_)):
-            raise TypeError("'random_state' must not be a boolean.")
-    max_bins = _validate_max_bins(max_bins)
-    if method not in ("label-bin", "bin"):
-        raise ValueError(f"'method' must be 'label-bin' or 'bin'. Got {method!r}.")
-    if correction == "v-ece-beta" and method != "label-bin":
-        raise ValueError("'method' must be 'label-bin' with beta-calibrated V-ECE.")
+    methods = ("khiops-linear", "khiops", "eq-freq", "eq-width")
+    if not isinstance(calibrator, str) or calibrator not in methods:
+        raise ValueError(f"'calibrator' must be one of {methods}. Got {calibrator!r}.")
+    if estimator not in ("plugin", "v-ece"):
+        raise ValueError("'estimator' must be 'plugin' or 'v-ece'.")
+    if granularity not in ("sample", "bin"):
+        raise ValueError("'granularity' must be 'sample' or 'bin'.")
+    if granularity == "bin" and calibrator == "khiops-linear":
+        raise ValueError("'granularity' must be 'sample' for linear calibration.")
     if multi_class_method not in ("top-label", "classwise"):
         raise ValueError(
             "'multi_class_method' must be 'top-label' or 'classwise'. "
             f"Got {multi_class_method!r}."
         )
+    max_bins = _validate_max_bins(max_bins)
+    if max_bins and calibrator == "khiops-linear":
+        raise ValueError(f"'max_bins' must be zero with calibrator={calibrator!r}.")
+    if isinstance(n_splits, (bool, np.bool_)) or not isinstance(
+        n_splits, (int, np.integer)
+    ):
+        raise ValueError("'n_splits' must be an integer of at least 1.")
+    if n_splits < 1:
+        raise ValueError(f"'n_splits' must be at least 1. It is {n_splits}.")
+    if estimator == "v-ece" and n_splits == 1:
+        raise ValueError("'n_splits' must be at least 2 for V-ECE.")
+    if isinstance(random_state, (bool, np.bool_)):
+        raise TypeError("'random_state' must not be a boolean.")
 
-    # Normalize labels while preserving binary and multiclass score matrices
+    # Normalize and validate inputs before constructing the shared folds
     y = _as_1d_array(y, "y")
     _check_no_missing_values(y, "y")
     y_scores = _as_score_array(y_scores, "y_scores")
@@ -1477,97 +1453,175 @@ def calibration_error(
         )
     check_consistent_length(y_scores, y)
     _check_no_infinite_values(y_scores, "y_scores")
-    if correction != "none" and (np.any(y_scores < 0) or np.any(y_scores > 1)):
-        raise ValueError("'y_scores' must contain values in [0, 1] with V-ECE.")
-    if correction != "none" and n_splits > len(y):
+    if np.any(y_scores < 0) or np.any(y_scores > 1):
+        raise ValueError("'y_scores' must contain values in [0, 1].")
+    if n_splits > len(y):
         raise ValueError(
             f"'n_splits' must not exceed the number of samples ({len(y)})."
         )
-
-    # Binary ECE uses the positive-class column when two columns are supplied
-    if y_scores.ndim == 1 or y_scores.shape[1] <= 2:
-        binary_scores = y_scores if y_scores.ndim == 1 else y_scores[:, -1]
-        if len(np.unique(y)) != 2:
-            raise ValueError(
-                "Binary ECE requires exactly two distinct target labels in 'y'."
-            )
-        binary_y = LabelEncoder().fit_transform(y)
-        if correction != "none":
-            return _binary_v_ece(
-                binary_scores,
-                binary_y,
-                correction=correction,
-                method=method,
-                histogram_method=histogram_method,
-                max_bins=max_bins,
-                n_splits=n_splits,
-                random_state=random_state,
-            )
-        return _binary_ece(
-            binary_scores,
-            binary_y,
-            method=method,
-            histogram_method=histogram_method,
-            max_bins=max_bins,
-        )
-    # 2-D array with > 2 columns: Multi-class ECE
+    y_scores = np.asarray(y_scores, dtype=float)
+    if n_splits == 1:
+        indexes = np.arange(len(y))
+        folds = [(indexes, indexes)]
     else:
-        if correction != "none" and multi_class_method == "classwise":
-            raise ValueError("'multi_class_method' must be 'top-label' with V-ECE.")
-        le = LabelEncoder().fit(y)
-        if len(le.classes_) != y_scores.shape[1]:
+        folds = list(
+            KFold(n_splits=n_splits, shuffle=True, random_state=random_state).split(y)
+        )
+
+    # Reduce binary, top-label, or one-vs-rest inputs to binary problems
+    encoder = LabelEncoder().fit(y)
+    if y_scores.ndim == 1 or y_scores.shape[1] <= 2:
+        if len(encoder.classes_) != 2:
             raise ValueError(
-                "Number of distinct labels in 'y' must match the number of "
-                "columns in multiclass 'y_scores': "
-                f"{len(le.classes_)} != {y_scores.shape[1]}."
+                "Binary CE requires exactly two distinct target labels in 'y'."
             )
-        if multi_class_method == "top-label":
-            prediction_indexes = np.argmax(y_scores, axis=1)
-            y_preds = (y == le.classes_[prediction_indexes]).astype(int)
-            y_pred_scores = y_scores[np.arange(len(y)), prediction_indexes]
-            if len(np.unique(y_preds)) != 2:
-                raise ValueError(
-                    "Top-label ECE requires both correct and incorrect predictions."
-                )
-            if correction != "none":
-                return _binary_v_ece(
-                    y_pred_scores,
-                    y_preds,
-                    correction=correction,
-                    method=method,
-                    histogram_method=histogram_method,
-                    max_bins=max_bins,
-                    n_splits=n_splits,
-                    random_state=random_state,
-                )
-            return _binary_ece(
-                y_pred_scores,
-                y_preds,
-                method=method,
-                histogram_method=histogram_method,
-                max_bins=max_bins,
+        scores = y_scores if y_scores.ndim == 1 else y_scores[:, -1]
+        return _cross_fitted_ce(
+            scores,
+            encoder.transform(y),
+            folds,
+            calibrator,
+            max_bins,
+            estimator,
+            granularity,
+        )
+    if len(encoder.classes_) != y_scores.shape[1]:
+        raise ValueError(
+            "Number of distinct labels in 'y' must match the number of "
+            f"columns in multiclass 'y_scores': {len(encoder.classes_)} "
+            f"!= {y_scores.shape[1]}."
+        )
+    if multi_class_method == "top-label":
+        indexes = np.argmax(y_scores, axis=1)
+        correct = (y == encoder.classes_[indexes]).astype(int)
+        if np.unique(correct).size != 2:
+            raise ValueError(
+                "Top-label CE requires both correct and incorrect predictions."
             )
+        return _cross_fitted_ce(
+            y_scores[np.arange(len(y)), indexes],
+            correct,
+            folds,
+            calibrator,
+            max_bins,
+            estimator,
+            granularity,
+        )
+    encoded_y = encoder.transform(y)
+    errors = [
+        _cross_fitted_ce(
+            y_scores[:, k],
+            (encoded_y == k).astype(int),
+            folds,
+            calibrator,
+            max_bins,
+            estimator,
+            granularity,
+        )
+        for k in range(y_scores.shape[1])
+    ]
+    prevalences = np.bincount(encoded_y, minlength=y_scores.shape[1]) / len(y)
+    return float(np.dot(errors, prevalences))
+
+
+def _cross_fitted_ce(
+    scores, y, folds, method, max_bins, estimator="plugin", granularity="sample"
+):
+    """Estimate a binary calibration error on shared fitting and evaluation folds."""
+    fold_errors = []
+    signed_projection = 0.0
+    for train, held_out in folds:
+        train_scores, train_y = scores[train], y[train]
+        eval_scores = scores[held_out]
+        if estimator == "v-ece" and method in ("khiops", "eq-freq", "eq-width"):
+            directions = _bin_directions(
+                train_scores,
+                train_y,
+                eval_scores,
+                granularity,
+                method,
+                max_bins,
+            )
+            signed_projection += np.dot(directions, eval_scores - y[held_out])
+            continue
+
+        single_class = np.unique(train_y).size == 1
+        histogram = None
+        if single_class and granularity == "bin":
+            if method == "khiops":
+                histogram = Histogram.from_data_and_breakpoints(
+                    train_scores, breakpoints=[0.0, 1.0], y=train_y
+                )
+            else:
+                histogram = Histogram.from_data(
+                    train_scores, y=train_y, method=method, max_bins=max_bins
+                )
+        if single_class:
+            calibrated = np.full(len(held_out), train_y[0], dtype=float)
         else:
-            assert multi_class_method == "classwise"
-            y_binarized = label_binarize(y, classes=le.classes_)
-            class_eces = []
-            for k in range(y_scores.shape[1]):
-                if len(np.unique(y_binarized[:, k])) != 2:
-                    raise ValueError(
-                        "Classwise ECE requires both positive and negative examples "
-                        f"for class {le.classes_[k]!r}."
-                    )
-                class_eces.append(
-                    _binary_ece(
-                        y_scores[:, k],
-                        y_binarized[:, k],
-                        method=method,
-                        histogram_method=histogram_method,
-                        max_bins=max_bins,
-                    )
+            histogram_method = "khiops" if method == "khiops-linear" else method
+            histogram = Histogram.from_data(
+                train_scores, y=train_y, method=histogram_method, max_bins=max_bins
+            )
+            calibration_method = (
+                "khiops-linear" if method == "khiops-linear" else "khiops"
+            )
+            if method == "eq-width":
+                bin_indexes = histogram.vfind(eval_scores)
+                nonempty = np.asarray(histogram.freqs) > 0
+                empty_samples = ~nonempty[bin_indexes]
+                calibrated = np.empty(len(eval_scores))
+                calibrated[~empty_samples] = calibrate_binary(
+                    eval_scores[~empty_samples],
+                    histogram,
+                    only_positive=True,
+                    method=calibration_method,
                 )
-            class_probas = np.unique(y, return_counts=True)[1] / len(y)
-            return float(np.dot(class_eces, class_probas))
+                if np.any(empty_samples):
+                    edges = np.asarray(histogram.breakpoints, dtype=float)
+                    empty_bins = bin_indexes[empty_samples]
+                    occupied = np.flatnonzero(nonempty)
+                    positions = np.searchsorted(occupied, empty_bins)
+                    left = occupied[np.maximum(positions - 1, 0)]
+                    right = occupied[np.minimum(positions, len(occupied) - 1)]
+                    # Edge differences avoid rounded duplicate centers.
+                    distance = (edges[empty_bins] - edges[left]) + (
+                        edges[empty_bins + 1] - edges[left + 1]
+                    )
+                    span = (edges[right] - edges[left]) + (
+                        edges[right + 1] - edges[left + 1]
+                    )
+                    weights = np.divide(
+                        distance, span, out=np.zeros_like(distance), where=span > 0
+                    )
+                    probabilities = np.asarray(histogram.target_probas)[:, 1]
+                    calibrated[empty_samples] = probabilities[left] + weights * (
+                        probabilities[right] - probabilities[left]
+                    )
+            else:
+                calibrated = calibrate_binary(
+                    eval_scores,
+                    histogram,
+                    only_positive=True,
+                    method=calibration_method,
+                )
+        if estimator == "v-ece":
+            signed_projection += np.dot(
+                np.sign(eval_scores - calibrated), eval_scores - y[held_out]
+            )
+        elif granularity == "sample":
+            fold_errors.append(np.mean(np.abs(calibrated - eval_scores)))
+        else:
+            bin_indexes = histogram.vfind(eval_scores)
+            differences = np.bincount(
+                bin_indexes,
+                weights=eval_scores - calibrated,
+                minlength=histogram.n_bins,
+            )
+            fold_errors.append(np.sum(np.abs(differences)) / len(held_out))
+    if estimator == "v-ece":
+        return max(0.0, float(signed_projection / len(y)))
+    return float(np.mean(fold_errors))
 
 
 def _safe_divide(numerator, denominator):
@@ -1582,15 +1636,11 @@ def _bin_directions(
     fit_scores,
     fit_y,
     eval_scores,
-    method: str,
+    granularity: str,
     histogram_method: str,
     max_bins: int,
 ):
-    """Computes bin directions for `eval_scores` from bins fitted on the fit data.
-
-    Returns the directions (zero in bins empty in the fit data) and the fit label
-    mean of each evaluated score's bin.
-    """
+    """Compute directions from fitting-bin statistics, using zero for empty bins."""
     # Fit bins on the fit data (Khiops yields one bin for a single-class target)
     if histogram_method == "khiops" and np.unique(fit_y).size == 1:
         histogram = Histogram.from_data_and_breakpoints(
@@ -1612,107 +1662,12 @@ def _bin_directions(
     label_means = _safe_divide(label_sums, counts)[eval_bins]
 
     # Compare the label mean with the score (label-bin) or mean score (bin)
-    if method == "label-bin":
+    if granularity == "sample":
         reference = eval_scores
     else:
         score_sums = np.bincount(fit_bins, weights=fit_scores, minlength=n_bins)
         reference = _safe_divide(score_sums, counts)[eval_bins]
-    directions = np.where(counts[eval_bins] > 0, np.sign(reference - label_means), 0)
-
-    return directions, label_means
-
-
-def _beta_directions(fit_scores, fit_y, eval_scores):
-    """Computes directions from beta calibration fitted on the training data."""
-    if np.unique(fit_y).size == 1:
-        return np.sign(eval_scores - fit_y[0])
-
-    def features(scores):
-        scores = np.clip(scores, 1e-15, 1 - 1e-15)
-        return np.column_stack(
-            (np.log(scores), -np.log1p(-scores), np.ones(len(scores)))
-        )
-
-    # Fit regularized beta calibration in logit space
-    fit_features = features(fit_scores)
-
-    def loss_and_gradient(params):
-        logits = fit_features @ params
-        loss = np.sum(np.logaddexp(0, (1 - 2 * fit_y) * logits))
-        loss += np.dot(params[:2], params[:2]) / 2
-        gradient = fit_features.T @ (expit(logits) - fit_y)
-        gradient[:2] += params[:2]
-        return loss, gradient
-
-    result = minimize(
-        loss_and_gradient,
-        [1.0, 1.0, 0.0],
-        jac=True,
-        method="L-BFGS-B",
-        options={"maxiter": 1000},
-    )
-    if not result.success:
-        raise RuntimeError(f"Beta calibration optimization failed: {result.message}")
-    return np.sign(eval_scores - expit(features(eval_scores) @ result.x))
-
-
-def _binary_v_ece(
-    y_scores,
-    y,
-    correction: str,
-    method: str,
-    histogram_method: str,
-    max_bins: int,
-    n_splits: int,
-    random_state,
-):
-    """Estimates binary V-ECE from cross-fitted directions."""
-    y_scores = np.asarray(y_scores, dtype=float)
-    y = np.asarray(y, dtype=np.int8)
-    splitter = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    signed_projection = 0.0
-
-    # Project held-out residuals on directions learned from the training complement
-    for train_indexes, eval_indexes in splitter.split(y_scores):
-        eval_scores = y_scores[eval_indexes]
-        if correction == "v-ece-beta":
-            directions = _beta_directions(
-                y_scores[train_indexes], y[train_indexes], eval_scores
-            )
-        else:
-            directions, _ = _bin_directions(
-                y_scores[train_indexes],
-                y[train_indexes],
-                eval_scores,
-                method,
-                histogram_method,
-                max_bins,
-            )
-        signed_projection += np.dot(directions, eval_scores - y[eval_indexes])
-
-    return max(0.0, float(signed_projection / len(y)))
-
-
-def _binary_ece(
-    y_scores,
-    y,
-    method: str = "label-bin",
-    histogram_method: str = "khiops",
-    max_bins: int = 0,
-):
-    """Estimates binary ECE with labels encoded as 0 and 1.
-
-    See `calibration_error` for details.
-    """
-    y_scores = np.asarray(_as_1d_array(y_scores, "y_scores"), dtype=float)
-    y = np.asarray(_as_1d_array(y, "y"), dtype=np.int8)
-    assert len(np.unique(y)) == 2
-
-    # In-sample, the direction-weighted gap to the bin label mean is the L1 ECE
-    directions, label_means = _bin_directions(
-        y_scores, y, y_scores, method, histogram_method, max_bins
-    )
-    return float(np.dot(directions, y_scores - label_means) / len(y))
+    return np.where(counts[eval_bins] > 0, np.sign(reference - label_means), 0)
 
 
 class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
@@ -2077,18 +2032,16 @@ def calibrate_binary(
     force_edges : bool, default=True
         *"khiops-linear" only*: If ``True``, also pins the calibrated
         probability to 0 at score 0 and to 1 at score 1. Requires scores in
-        [0, 1].
+        [0, 1]. If the constrained fit fails, calibration retries without
+        pinned edges.
 
     Raises
     ------
     ValueError
         If ``method`` is unsupported, scores violate the :ref:`input-requirements`,
         or the histogram lacks binary target statistics. For "khiops-linear",
-        also if the histogram lacks score statistics or the calibration
-        constraints are unsatisfiable. For "khiops", also if scores map to
-        empty bins.
-    RuntimeError
-        If the linearization optimizer fails.
+        also if the histogram lacks score statistics. For "khiops", including
+        fallback to "khiops", also if scores map to empty bins.
     TypeError
         ``only_positive`` or ``force_edges`` is not a boolean.
 
@@ -2112,7 +2065,10 @@ def calibrate_binary(
     float64 precision share a node.
 
     With ``force_edges``, nodes at 0 and 1 are pinned to probabilities 0
-    and 1. The positive rate must be reachable under these pins.
+    and 1. If the fit is infeasible or the optimizer fails, it is retried
+    without pinned edges. If that fit fails, calibration falls back to the
+    staircase method. Each fallback emits a warning. Input errors are not
+    suppressed.
 
     .. rubric:: Bin lookup
 
@@ -2139,8 +2095,26 @@ def calibrate_binary(
             'build it with a factory method or use method="khiops".'
         )
 
+    # Fit the requested curve, relaxing the constraints if it cannot be solved
+    curve = None
+    if is_linear:
+        _check_no_infinite_values(y_scores, "y_scores")
+        for pinned in (True, False) if force_edges else (False,):
+            try:
+                curve = _fit_linear_curve(histogram, pinned)
+                break
+            except (
+                _LinearCalibrationInfeasibleError,
+                _LinearCalibrationOptimizationError,
+            ) as error:
+                fallback = "force_edges=False" if pinned else 'method="khiops"'
+                warnings.warn(
+                    f"{error} Falling back to {fallback}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
     # Map each score to its class probabilities
-    curve = _fit_linear_curve(histogram, force_edges) if is_linear else None
     calibrated_probas = _map_binary_scores(y_scores, histogram, curve)
     if only_positive:
         return calibrated_probas[:, 1]

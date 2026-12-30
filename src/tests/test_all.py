@@ -6,6 +6,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache, partial
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -37,7 +38,20 @@ from khalib import (
 from khalib import main as khalib_main
 from khalib.main import compute_dirac_indexes
 
-legacy_ece = partial(calibration_error, correction="none")
+plugin_ece = partial(
+    calibration_error, calibrator="khiops", estimator="plugin", n_splits=1
+)
+
+
+def ce_v2(y_scores, y, n_splits=5, method="khiops-linear", **kwargs):
+    return calibration_error(
+        y_scores,
+        y,
+        n_splits=n_splits,
+        calibrator=method,
+        estimator="plugin",
+        **kwargs,
+    )
 
 
 @pytest.fixture(
@@ -53,7 +67,7 @@ def fixture_score_api(request):
             Histogram.from_data_and_breakpoints, breakpoints=[0.0, 1.0], y=[0, 1]
         ),
         "calibrate": partial(calibrate_binary, histogram=histogram),
-        "ece": partial(legacy_ece, y=[0, 1]),
+        "ece": partial(plugin_ece, y=[0, 1]),
         "diagram": partial(build_reliability_diagram, y=[0, 1]),
         "vfind": histogram.vfind,
     }[request.param]
@@ -201,11 +215,11 @@ def test_score_apis_reject_complex_labels(function, labels):
             id="histogram-manual",
         ),
         pytest.param(
-            partial(calibration_error, [0.1, 0.9], histogram_method="eq-width"),
+            partial(calibration_error, [0.1, 0.9], calibrator="eq-width"),
             id="ece-eq-width",
         ),
         pytest.param(
-            partial(calibration_error, [0.1, 0.9], histogram_method="eq-freq"),
+            partial(calibration_error, [0.1, 0.9], calibrator="eq-freq"),
             id="ece-eq-freq",
         ),
         pytest.param(partial(build_reliability_diagram, [0.1, 0.9]), id="diagram"),
@@ -1023,7 +1037,7 @@ class TestHistogram:
                 Histogram.from_data_and_breakpoints, breakpoints=[0.0, 1.0]
             ),
             "vfind": histogram.vfind,
-            "ece": partial(legacy_ece, y=[0, 1]),
+            "ece": partial(plugin_ece, y=[0, 1]),
             "calibrate": partial(calibrate_binary, histogram=histogram),
             "diagram": partial(build_reliability_diagram, y=[0, 1]),
         }[api]
@@ -1768,13 +1782,297 @@ def fixture_fixed_folds(monkeypatch):
     monkeypatch.setattr(khalib_main, "KFold", FixedKFold)
 
 
+class TestCEV2:
+    def test_one_split_fits_and_evaluates_on_full_sample(self, monkeypatch):
+        scores = np.array([0.1, 0.2, 0.8, 0.9])
+        labels = np.array([0, 1, 1, 1])
+        histogram = Histogram.from_data(scores, y=labels, method="eq-freq")
+        expected = np.mean(
+            np.abs(
+                khalib_main.calibrate_binary(
+                    scores, histogram, only_positive=True, method="khiops"
+                )
+                - scores
+            )
+        )
+
+        def unexpected_kfold(*args, **kwargs):
+            pytest.fail("n_splits=1 must not construct KFold.")
+
+        monkeypatch.setattr(khalib_main, "KFold", unexpected_kfold)
+        assert ce_v2(scores, labels, n_splits=1, method="eq-freq") == pytest.approx(
+            expected
+        )
+
+    @pytest.mark.parametrize(
+        "method", ["khiops-linear", "khiops", "eq-freq", "eq-width"]
+    )
+    def test_methods_cross_fit(self, method, fixed_folds):
+        scores = np.array([0.2, 0.8, 0.2, 0.8])
+        labels = np.array([1, 0, 1, 0])
+        result = ce_v2(scores, labels, n_splits=2, method=method)
+        if method in ("khiops", "eq-freq", "eq-width"):
+            assert result == pytest.approx(0.8)
+        else:
+            assert 0 <= result <= 1
+
+    def test_unequal_fold_means_and_calibrate_binary_reuse(self, monkeypatch):
+        calls = []
+
+        def calibrate(scores, histogram, only_positive, method):
+            calls.append((np.array(scores), histogram, only_positive, method))
+            return np.zeros(len(scores))
+
+        monkeypatch.setattr(khalib_main, "calibrate_binary", calibrate)
+        scores = np.array([0.1, 0.2, 0.3, 0.4, 0.9])
+        labels = [0, 1, 0, 1, 0]
+        result = ce_v2(scores, labels, n_splits=2, method="eq-freq")
+        # KFold(random_state=0) holds out [0, 1, 2], then [3, 4].
+        assert result == pytest.approx((0.2 + 0.65) / 2)
+        assert len(calls) == 2
+        assert all(call[2:] == (True, "khiops") for call in calls)
+        np.testing.assert_array_equal(calls[0][0], scores[:3])
+        np.testing.assert_array_equal(calls[1][0], scores[3:])
+
+    def test_empty_equal_width_bins_use_interpolated_center(self, monkeypatch):
+        scores = np.array([0.0, 1.0, 0.1, 0.26, 0.49, 0.51, 0.74, 0.9])
+        labels = np.array([0, 1, 0, 0, 0, 0, 0, 0])
+        original = khalib_main.calibrate_binary
+        calls = []
+
+        def calibrate(*args, **kwargs):
+            calls.append(np.array(args[0]))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(khalib_main, "calibrate_binary", calibrate)
+        for index, probability in [
+            (2, 0),
+            (3, 1 / 3),
+            (4, 1 / 3),
+            (5, 2 / 3),
+            (6, 2 / 3),
+            (7, 1),
+        ]:
+            result = khalib_main._cross_fitted_ce(
+                scores, labels, [(np.array([0, 1]), np.array([index]))], "eq-width", 4
+            )
+            assert result == pytest.approx(abs(probability - scores[index]))
+        assert len(calls) == 6
+        np.testing.assert_array_equal(calls[0], [0.1])
+        assert calls[1].size == 0
+
+    def test_empty_bin_centers_remain_distinct_at_float_precision(self):
+        lower = 0.9
+        edges = lower + np.spacing(lower) * np.arange(5)
+        scores = np.array([edges[0], edges[-1], edges[2], edges[3]])
+        labels = np.array([0, 1, 0, 0])
+        for index, probability in [(2, 1 / 3), (3, 2 / 3)]:
+            result = khalib_main._cross_fitted_ce(
+                scores, labels, [(np.array([0, 1]), np.array([index]))], "eq-width", 4
+            )
+            assert result == pytest.approx(abs(probability - scores[index]))
+
+    @pytest.mark.parametrize(
+        "method", ["khiops-linear", "khiops", "eq-freq", "eq-width"]
+    )
+    def test_single_class_training_folds(self, method, fixed_folds):
+        assert ce_v2(
+            [0.2, 0.3, 0.7, 0.8], [0, 0, 1, 1], n_splits=2, method=method
+        ) == pytest.approx(0.75)
+
+    def test_binary_score_shapes_and_seed(self):
+        scores = np.array([0.05, 0.2, 0.4, 0.6, 0.8, 0.95])
+        labels = np.array(["no", "yes", "no", "yes", "no", "yes"])
+        kwargs = {"n_splits": 3, "method": "eq-freq", "random_state": 42}
+        expected = ce_v2(scores, labels, **kwargs)
+        assert ce_v2(scores[:, None], labels[:, None], **kwargs) == expected
+        assert (
+            ce_v2(np.column_stack((1 - scores, scores)), labels, **kwargs) == expected
+        )
+        np.testing.assert_array_equal(scores, [0.05, 0.2, 0.4, 0.6, 0.8, 0.95])
+
+    def test_default_linear_calibrator_reuses_calibrate_binary(
+        self, fixed_folds, monkeypatch
+    ):
+        original = khalib_main.calibrate_binary
+        methods = []
+
+        def calibrate(*args, **kwargs):
+            methods.append(kwargs["method"])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(khalib_main, "calibrate_binary", calibrate)
+        calibration_error([0.2, 0.8, 0.2, 0.8], [0, 1, 0, 1], n_splits=2)
+        assert methods == ["khiops-linear", "khiops-linear"]
+
+    def test_multiclass_modes(self, fixed_folds):
+        scores = np.array(
+            [[0.8, 0.1, 0.1], [0.1, 0.7, 0.2], [0.1, 0.2, 0.7], [0.6, 0.2, 0.2]]
+        )
+        labels = np.array([0, 2, 2, 1])
+        kwargs = {"n_splits": 2, "method": "eq-freq", "max_bins": 2}
+        assert ce_v2(scores, labels, **kwargs) == ce_v2(
+            [0.8, 0.7, 0.7, 0.6], [1, 0, 1, 0], **kwargs
+        )
+        class_errors = [
+            ce_v2(scores[:, k], (labels == k).astype(int), **kwargs) for k in range(3)
+        ]
+        assert ce_v2(scores, labels, multi_class_method="classwise", **kwargs) == (
+            pytest.approx(np.dot(class_errors, [0.25, 0.25, 0.5]))
+        )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "error", "match"),
+        [
+            ({"n_splits": 0}, ValueError, "at least 1"),
+            ({"n_splits": 5}, ValueError, "must not exceed"),
+            ({"n_splits": True}, ValueError, "must be an integer"),
+            ({"random_state": True}, TypeError, "must not be a boolean"),
+            ({"method": "unknown"}, ValueError, "'calibrator'"),
+            ({"method": "beta"}, ValueError, "'calibrator'"),
+            ({"method": "khiops-linear", "max_bins": 2}, ValueError, "'max_bins'"),
+            ({"method": "eq-width", "max_bins": -1}, ValueError, "'max_bins'"),
+            ({"multi_class_method": "unknown"}, ValueError, "'multi_class_method'"),
+        ],
+    )
+    def test_invalid_options(self, kwargs, error, match):
+        with pytest.raises(error, match=match):
+            ce_v2([0.2, 0.8, 0.3, 0.7], [0, 1, 0, 1], **kwargs)
+
+    @pytest.mark.parametrize("scores", [[-0.1, 0.8], [0.1, 1.1], [0.1, np.nan]])
+    def test_invalid_scores(self, scores):
+        with pytest.raises(ValueError, match="'y_scores'"):
+            ce_v2(scores, [0, 1], n_splits=2)
+
+
+class TestUnifiedCalibrationError:
+    @pytest.mark.parametrize(
+        ("estimator", "granularity", "expected"),
+        [
+            ("plugin", "sample", 0.3),
+            ("plugin", "bin", 0.1),
+            ("v-ece", "sample", 0.55),
+            ("v-ece", "bin", 0.0),
+        ],
+    )
+    def test_estimators_and_granularities(
+        self, fixed_folds, estimator, granularity, expected
+    ):
+        assert calibration_error(
+            [0.1, 0.9, 0.2, 0.4],
+            [1, 0, 0, 1],
+            calibrator="eq-freq",
+            estimator=estimator,
+            granularity=granularity,
+            n_splits=2,
+            max_bins=1,
+        ) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        ("granularity", "expected"), [("sample", 0.35), ("bin", 0.25)]
+    )
+    def test_in_sample_histogram_error(self, granularity, expected):
+        assert calibration_error(
+            [0.1, 0.2, 0.8, 0.9],
+            [0, 1, 1, 1],
+            calibrator="eq-freq",
+            estimator="plugin",
+            granularity=granularity,
+            n_splits=1,
+            max_bins=1,
+        ) == pytest.approx(expected)
+
+    def test_bin_plugin_interpolates_empty_equal_width_bins(self, fixed_folds):
+        assert calibration_error(
+            [0.0, 1.0, 0.26, 0.74],
+            [0, 1, 1, 0],
+            calibrator="eq-width",
+            estimator="plugin",
+            granularity="bin",
+            max_bins=4,
+            n_splits=2,
+        ) == pytest.approx((1 + (1 / 3 - 0.26)) / 2)
+
+    @pytest.mark.parametrize("calibrator", ["khiops", "eq-freq", "eq-width"])
+    def test_bin_plugin_handles_single_class_training(self, calibrator, fixed_folds):
+        assert calibration_error(
+            [0.2, 0.3, 0.7, 0.8],
+            [0, 0, 1, 1],
+            calibrator=calibrator,
+            estimator="plugin",
+            granularity="bin",
+            n_splits=2,
+        ) == pytest.approx(0.75)
+
+    def test_variational_directions_from_fitted_probabilities(self, fixed_folds):
+        scores = np.array([0.1, 0.9, 0.2, 0.8])
+        labels = np.array([1, 0, 0, 1])
+        predictions = np.empty(4)
+        for train, held_out in [([2, 3], [0, 1]), ([0, 1], [2, 3])]:
+            histogram = Histogram.from_data(scores[train], y=labels[train])
+            predicted = calibrate_binary(
+                scores[held_out],
+                histogram,
+                method="khiops-linear",
+                only_positive=True,
+            )
+            predictions[held_out] = predicted
+        expected = max(0.0, np.mean(np.sign(scores - predictions) * (scores - labels)))
+        assert calibration_error(
+            scores, labels, calibrator="khiops-linear", n_splits=2
+        ) == pytest.approx(expected)
+
+    @pytest.mark.parametrize("estimator", ["plugin", "v-ece"])
+    @pytest.mark.parametrize("granularity", ["sample", "bin"])
+    def test_classwise_uses_prevalence_and_shared_folds(self, estimator, granularity):
+        scores = np.array(
+            [[0.8, 0.1, 0.1], [0.1, 0.7, 0.2], [0.1, 0.2, 0.7], [0.6, 0.2, 0.2]]
+        )
+        labels = np.array([0, 2, 2, 1])
+        kwargs = {
+            "calibrator": "eq-freq",
+            "estimator": estimator,
+            "granularity": granularity,
+            "n_splits": 2,
+            "random_state": 7,
+            "max_bins": 2,
+        }
+        errors = [
+            calibration_error(scores[:, k], labels == k, **kwargs) for k in range(3)
+        ]
+        assert calibration_error(
+            scores, labels, multi_class_method="classwise", **kwargs
+        ) == pytest.approx(np.dot(errors, [0.25, 0.25, 0.5]))
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"estimator": "v-ece", "n_splits": 1}, "'n_splits'"),
+            ({"estimator": "invalid"}, "'estimator'"),
+            ({"estimator": None}, "'estimator'"),
+            ({"calibrator": "invalid"}, "'calibrator'"),
+            ({"calibrator": "beta"}, "'calibrator'"),
+            ({"granularity": "invalid"}, "'granularity'"),
+            ({"granularity": "bin", "calibrator": "khiops-linear"}, "'granularity'"),
+        ],
+    )
+    def test_rejects_invalid_combinations(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            calibration_error([0.2, 0.8], [0, 1], **kwargs)
+
+
 class TestECE:
-    @pytest.mark.parametrize("correction", ["none", "v-ece-khalib", "v-ece-beta"])
-    def test_khiops_normalization_preserves_raw_score_residuals(self, correction):
+    @pytest.mark.parametrize(
+        ("estimator", "calibrator"),
+        [("plugin", "khiops-linear"), ("v-ece", "khiops")],
+    )
+    def test_khiops_normalization_preserves_raw_score_residuals(
+        self, estimator, calibrator
+    ):
         scores = np.full(40, 0.12345678904)
         labels = np.tile([0, 1], 20)
         assert calibration_error(
-            scores, labels, correction=correction
+            scores, labels, estimator=estimator, calibrator=calibrator
         ) == pytest.approx(0.37654321096, rel=0, abs=1e-15)
         np.testing.assert_array_equal(scores, np.full(40, 0.12345678904))
 
@@ -1792,18 +2090,18 @@ class TestECE:
         assert calibration_error(
             scores,
             labels,
-            correction="v-ece-khalib",
-            method="label-bin",
-            histogram_method="eq-freq",
+            estimator="v-ece",
+            granularity="sample",
+            calibrator="eq-freq",
             n_splits=2,
         ) == pytest.approx(0.8)
         assert (
             calibration_error(
                 scores,
                 labels,
-                correction="v-ece-khalib",
-                method="bin",
-                histogram_method="eq-freq",
+                estimator="v-ece",
+                granularity="bin",
+                calibrator="eq-freq",
                 n_splits=2,
             )
             == 0.0
@@ -1824,9 +2122,9 @@ class TestECE:
             calibration_error(
                 [0.1, 0.3, 0.3, 0.7],
                 [0, 1, 0, 1],
-                correction="v-ece-khalib",
-                method="label-bin",
-                histogram_method="eq-freq",
+                estimator="v-ece",
+                granularity="sample",
+                calibrator="eq-freq",
                 n_splits=2,
             )
             == 0.0
@@ -1845,107 +2143,47 @@ class TestECE:
             calibration_error(
                 [0.8, 0.9, 0.1, 0.2],
                 [0, 1, 0, 1],
-                correction="v-ece-khalib",
-                histogram_method="eq-freq",
+                estimator="v-ece",
+                calibrator="eq-freq",
                 n_splits=2,
             )
             == 0.0
         )
 
-    @pytest.mark.filterwarnings("error")
+    def test_v_ece_bin_granularity_with_equal_width_empty_bins(
+        self, fixed_folds, monkeypatch
+    ):
+        histogram_inputs = []
+
+        def fit_histogram(x, y, method, max_bins):
+            histogram_inputs.append((method, max_bins))
+            return Histogram.from_data_and_breakpoints(
+                x, breakpoints=[0.0, 0.3, 0.7, 1.0], y=y
+            )
+
+        monkeypatch.setattr(Histogram, "from_data", fit_histogram)
+        assert (
+            calibration_error(
+                [0.1, 0.9, 0.5, 0.5],
+                [0, 1, 1, 0],
+                estimator="v-ece",
+                calibrator="eq-width",
+                granularity="bin",
+                max_bins=3,
+                n_splits=2,
+            )
+            == 0.0
+        )
+        assert histogram_inputs == [("eq-width", 3), ("eq-width", 3)]
+
     def test_v_ece_supports_single_class_training_complements(self, fixed_folds):
         ece = calibration_error(
             [0.2, 0.3, 0.7, 0.8],
             [0, 0, 1, 1],
-            correction="v-ece-khalib",
+            estimator="v-ece",
             n_splits=2,
         )
         assert isinstance(ece, float)
-
-    def test_beta_v_ece_fits_training_folds_and_scores_held_out_samples(
-        self, fixed_folds
-    ):
-        scores = np.array([0.0, 0.4, 0.6, 1.0])
-        labels = np.array([1, 0, 0, 1])
-        directions = np.empty(len(scores))
-        clipped = np.clip(scores, 1e-15, 1 - 1e-15)
-        features = np.column_stack((np.log(clipped), -np.log1p(-clipped)))
-        for train, held_out in [([2, 3], [0, 1]), ([0, 1], [2, 3])]:
-            model = LogisticRegression(C=1, solver="lbfgs", tol=1e-12, max_iter=1000)
-            model.fit(features[train], labels[train])
-            predictions = model.predict_proba(features[held_out])[:, 1]
-            directions[held_out] = np.sign(scores[held_out] - predictions)
-        expected = max(0.0, np.mean(directions * (scores - labels)))
-
-        assert calibration_error(
-            scores, labels, correction="v-ece-beta", n_splits=2
-        ) == pytest.approx(expected)
-        assert expected == pytest.approx(0.5)
-
-    def test_beta_v_ece_clips_only_after_aggregating_folds(self, fixed_folds):
-        assert calibration_error(
-            [0.094, 0.976, 0.761, 0.786],
-            [0, 1, 0, 1],
-            correction="v-ece-beta",
-            n_splits=2,
-        ) == pytest.approx(0.10725)
-
-    @pytest.mark.filterwarnings("error")
-    def test_beta_v_ece_supports_single_class_training_complements(self, fixed_folds):
-        assert (
-            calibration_error(
-                [0.2, 0.3, 0.7, 0.8],
-                [0, 0, 1, 1],
-                correction="v-ece-beta",
-                n_splits=2,
-            )
-            == 0.0
-        )
-
-    def test_beta_v_ece_supports_top_label_multiclass_scores(self, fixed_folds):
-        scores = [[0.8, 0.1, 0.1], [0.1, 0.7, 0.2], [0.1, 0.2, 0.7], [0.6, 0.2, 0.2]]
-        labels = [0, 2, 2, 1]
-        assert calibration_error(
-            scores, labels, correction="v-ece-beta", n_splits=2
-        ) == calibration_error(
-            [0.8, 0.7, 0.7, 0.6],
-            [1, 0, 1, 0],
-            correction="v-ece-beta",
-            n_splits=2,
-        )
-
-    def test_beta_v_ece_ignores_histogram_options(self, fixed_folds, monkeypatch):
-        def unexpected_histogram(*args, **kwargs):
-            pytest.fail("Beta V-ECE must not fit a histogram")
-
-        monkeypatch.setattr(Histogram, "from_data", unexpected_histogram)
-        args = ([0.1, 0.4, 0.6, 0.9], [0, 1, 0, 1])
-        kwargs = {"correction": "v-ece-beta", "n_splits": 2}
-        assert calibration_error(*args, **kwargs) == calibration_error(
-            *args, histogram_method="eq-width", max_bins=2, **kwargs
-        )
-
-    def test_beta_v_ece_rejects_bin_method(self):
-        with pytest.raises(ValueError, match="must be 'label-bin'"):
-            calibration_error([0.1, 0.9], [0, 1], correction="v-ece-beta", method="bin")
-
-    def test_beta_v_ece_reports_optimization_failure(self, fixed_folds, monkeypatch):
-        class Failure:
-            success = False
-            message = "optimization failed"
-
-        monkeypatch.setattr(khalib_main, "minimize", lambda *args, **kwargs: Failure())
-        with pytest.raises(RuntimeError, match="optimization failed"):
-            calibration_error(
-                [0.1, 0.4, 0.6, 0.9],
-                [0, 1, 0, 1],
-                correction="v-ece-beta",
-                n_splits=2,
-            )
-
-    def test_old_v_ece_name_is_rejected(self):
-        with pytest.raises(ValueError, match="'correction'"):
-            calibration_error([0.1, 0.9], [0, 1], correction="v-ece")
 
     def test_v_ece_supports_top_label_multiclass_scores(self, fixed_folds, monkeypatch):
         fitted = []
@@ -1965,8 +2203,8 @@ class TestECE:
             calibration_error(
                 scores,
                 [0, 2, 2, 1],
-                correction="v-ece-khalib",
-                histogram_method="eq-freq",
+                estimator="v-ece",
+                calibrator="eq-freq",
                 n_splits=2,
             )
             >= 0.0
@@ -1984,25 +2222,14 @@ class TestECE:
             ({"random_state": True}, TypeError, "must not be a boolean"),
         ],
     )
-    @pytest.mark.parametrize("correction", ["v-ece-khalib", "v-ece-beta"])
-    def test_v_ece_rejects_unsupported_options(self, correction, kwargs, error, match):
+    def test_v_ece_rejects_unsupported_options(self, kwargs, error, match):
         with pytest.raises(error, match=match):
             calibration_error(
                 [0.2, 0.8],
                 [0, 1],
-                correction=correction,
+                estimator="v-ece",
+                calibrator="khiops-linear",
                 **kwargs,
-            )
-
-    @pytest.mark.parametrize("correction", ["v-ece-khalib", "v-ece-beta"])
-    def test_v_ece_rejects_classwise_multiclass_scores(self, correction):
-        with pytest.raises(ValueError, match="must be 'top-label'"):
-            calibration_error(
-                [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]],
-                [0, 1, 2],
-                correction=correction,
-                multi_class_method="classwise",
-                n_splits=2,
             )
 
     @pytest.mark.parametrize(
@@ -2012,41 +2239,28 @@ class TestECE:
             ([0.2, 1.1], r"values in \[0, 1\]"),
         ],
     )
-    @pytest.mark.parametrize("correction", ["v-ece-khalib", "v-ece-beta"])
-    def test_v_ece_rejects_scores_outside_probability_range(
-        self, correction, scores, match
-    ):
+    def test_v_ece_rejects_scores_outside_probability_range(self, scores, match):
         with pytest.raises(ValueError, match=match):
             calibration_error(
                 scores,
                 [0, 1],
-                correction=correction,
-                histogram_method="eq-freq",
+                estimator="v-ece",
+                calibrator="eq-freq",
                 n_splits=2,
             )
 
-    def test_v_ece_is_the_default_correction(self):
+    def test_v_ece_is_the_default_estimator(self):
         scores = [0.1, 0.4, 0.7, 0.9, 0.2, 0.6]
         labels = [0, 1, 1, 0, 0, 1]
-        kwargs = {"histogram_method": "eq-freq", "n_splits": 2}
+        kwargs = {"calibrator": "eq-freq", "n_splits": 2}
         assert calibration_error(scores, labels, **kwargs) == calibration_error(
-            scores, labels, correction="v-ece-khalib", **kwargs
+            scores, labels, estimator="v-ece", **kwargs
         )
-        assert calibration_error(scores, labels, **kwargs) != legacy_ece(
+        assert calibration_error(scores, labels, **kwargs) != plugin_ece(
             scores, labels, **kwargs
         )
 
-    @pytest.mark.parametrize("method", ["bin", "label-bin"])
-    def test_large_integer_scores_do_not_overflow_accumulation(self, method):
-        score = 2**62
-        assert legacy_ece(
-            np.full(5, score, dtype=np.int64),
-            [0, 1, 0, 1, 0],
-            method=method,
-            histogram_method="eq-width",
-        ) == pytest.approx(float(score))
-
-    @pytest.mark.parametrize("parameter", ["method", "multi_class_method"])
+    @pytest.mark.parametrize("parameter", ["granularity", "multi_class_method"])
     @pytest.mark.parametrize("invalid", ["typo", "", None])
     @pytest.mark.parametrize(
         ("scores", "labels"),
@@ -2059,7 +2273,7 @@ class TestECE:
         self, parameter, invalid, scores, labels
     ):
         with pytest.raises(ValueError, match=rf"'{parameter}' must be"):
-            legacy_ece(scores, labels, **{parameter: invalid})
+            plugin_ece(scores, labels, **{parameter: invalid})
 
     @pytest.mark.parametrize(
         ("scores", "labels"),
@@ -2077,7 +2291,7 @@ class TestECE:
         with pytest.raises(ValueError, match="'y_scores' must not contain NaN"):
             calibration_error(scores, labels)
 
-    @pytest.mark.parametrize("method", ["bin", "label-bin"])
+    @pytest.mark.parametrize("granularity", ["bin", "sample"])
     @pytest.mark.parametrize(
         ("scores", "labels", "multi_class_method"),
         [
@@ -2095,13 +2309,13 @@ class TestECE:
         ],
     )
     def test_ece_modes_do_not_bypass_nan_validation(
-        self, method, scores, labels, multi_class_method
+        self, granularity, scores, labels, multi_class_method
     ):
         with pytest.raises(ValueError, match="'y_scores' must not contain NaN"):
-            legacy_ece(
+            plugin_ece(
                 scores,
                 labels,
-                method=method,
+                granularity=granularity,
                 multi_class_method=multi_class_method,
             )
 
@@ -2117,7 +2331,7 @@ class TestECE:
         with pytest.raises(ValueError, match="'y_scores' must not contain infinite"):
             calibration_error(scores, labels)
 
-    @pytest.mark.parametrize("method", ["bin", "label-bin"])
+    @pytest.mark.parametrize("granularity", ["bin", "sample"])
     @pytest.mark.parametrize("multi_class_method", ["top-label", "classwise"])
     @pytest.mark.parametrize(
         ("scores", "labels"),
@@ -2128,23 +2342,25 @@ class TestECE:
             ([[0.4, 0.4, 0.2], [0.1, 0.8, 0.1], [0.7, 0.2, 0.1]], [0, 1, 2]),
         ],
     )
-    def test_numeric_object_scores(self, method, multi_class_method, scores, labels):
+    def test_numeric_object_scores(
+        self, granularity, multi_class_method, scores, labels
+    ):
         # Object scores must behave like floating-point scores in every ECE mode
-        kwargs = {"method": method, "multi_class_method": multi_class_method}
-        expected = legacy_ece(np.array(scores, dtype=float), labels, **kwargs)
-        assert legacy_ece(
+        kwargs = {"granularity": granularity, "multi_class_method": multi_class_method}
+        expected = plugin_ece(np.array(scores, dtype=float), labels, **kwargs)
+        assert plugin_ece(
             np.array(scores, dtype=object), labels, **kwargs
         ) == pytest.approx(expected)
 
     @pytest.mark.parametrize(
-        ("method", "expected"), [("bin", 1 / 30), ("label-bin", 13 / 90)]
+        ("granularity", "expected"), [("bin", 1 / 30), ("sample", 13 / 90)]
     )
     @pytest.mark.parametrize("labels", [[0, 1, 2], ["bird", "cat", "dog"]])
-    def test_top_label_ties_select_first_class(self, method, expected, labels):
+    def test_top_label_ties_select_first_class(self, granularity, expected, labels):
         # The tied first row is correct only when the first maximum is selected
         scores = [[0.4, 0.4, 0.2], [0.1, 0.8, 0.1], [0.7, 0.2, 0.1]]
-        assert legacy_ece(
-            scores, labels, method=method, histogram_method="eq-width", max_bins=1
+        assert plugin_ece(
+            scores, labels, granularity=granularity, calibrator="eq-width", max_bins=1
         ) == pytest.approx(expected)
 
     @pytest.mark.parametrize("multi_class_method", ["top-label", "classwise"])
@@ -2161,9 +2377,9 @@ class TestECE:
     )
     def test_rejects_mismatched_sample_counts(self, scores, y, multi_class_method):
         with pytest.raises(ValueError, match="inconsistent numbers of samples"):
-            legacy_ece(scores, y, multi_class_method=multi_class_method)
+            plugin_ece(scores, y, multi_class_method=multi_class_method)
 
-    @pytest.mark.parametrize("method", ["bin", "label-bin"])
+    @pytest.mark.parametrize("granularity", ["bin", "sample"])
     @pytest.mark.parametrize("multi_class_method", ["top-label", "classwise"])
     @pytest.mark.parametrize(
         "y",
@@ -2174,7 +2390,9 @@ class TestECE:
             [0, 1, 2, 3],
         ],
     )
-    def test_multiclass_rejects_mismatched_classes(self, method, multi_class_method, y):
+    def test_multiclass_rejects_mismatched_classes(
+        self, granularity, multi_class_method, y
+    ):
         # Reject missing or extra labels before mapping score columns to classes
         scores = np.array(
             [[0.1, 0.2, 0.7], [0.8, 0.1, 0.1], [0.2, 0.6, 0.2], [0.3, 0.3, 0.4]]
@@ -2184,39 +2402,34 @@ class TestECE:
             match="Number of distinct labels in 'y' must match.*"
             rf"{len(set(y))} != 3",
         ):
-            legacy_ece(scores, y, method=method, multi_class_method=multi_class_method)
+            plugin_ece(
+                scores,
+                y,
+                granularity=granularity,
+                multi_class_method=multi_class_method,
+            )
 
-    @pytest.mark.parametrize("method", ["bin", "label-bin"])
+    @pytest.mark.parametrize("granularity", ["bin", "sample"])
     @pytest.mark.parametrize("all_correct", [False, True])
-    def test_top_label_rejects_single_correctness_outcome(self, method, all_correct):
+    def test_top_label_rejects_single_correctness_outcome(
+        self, granularity, all_correct
+    ):
         # Vary confidence while keeping every prediction correct or incorrect
         scores = np.array([[0.8, 0.1, 0.1], [0.1, 0.7, 0.2], [0.2, 0.2, 0.6]])
         y = np.array([0, 1, 2]) if all_correct else np.array([1, 2, 0])
         with pytest.raises(
-            ValueError, match="Top-label ECE requires both correct and incorrect"
+            ValueError, match="Top-label CE requires both correct and incorrect"
         ):
-            legacy_ece(scores, y, method=method)
+            plugin_ece(scores, y, granularity=granularity)
 
     @pytest.mark.parametrize(
         "scores", [[0.8, 0.9], [[0.8], [0.9]], [[0.2, 0.8], [0.1, 0.9]]]
     )
     def test_binary_rejects_single_class_target(self, scores):
-        with pytest.raises(ValueError, match="Binary ECE requires exactly two"):
-            legacy_ece(np.array(scores), np.array(["cat", "cat"]))
+        with pytest.raises(ValueError, match="Binary CE requires exactly two"):
+            plugin_ece(np.array(scores), np.array(["cat", "cat"]))
 
-    def test_classwise_target_error_has_context(self, monkeypatch):
-        # Simulate a one-vs-rest target that lacks one outcome
-        monkeypatch.setattr(
-            khalib_main, "label_binarize", lambda *args, **kwargs: np.zeros((3, 3))
-        )
-        with pytest.raises(
-            ValueError, match="Classwise ECE requires both positive and negative"
-        ):
-            legacy_ece(
-                np.eye(3), np.array(["a", "b", "c"]), multi_class_method="classwise"
-            )
-
-    @pytest.mark.parametrize("method", ["bin", "label-bin"])
+    @pytest.mark.parametrize("granularity", ["bin", "sample"])
     @pytest.mark.parametrize(
         "convert",
         [
@@ -2224,23 +2437,24 @@ class TestECE:
             pytest.param(lambda values: values.tolist(), id="list"),
         ],
     )
-    def test_binary_vector_inputs(self, method, convert):
+    def test_binary_vector_inputs(self, granularity, convert):
         # Compare list and single-column inputs with vector inputs
         scores = np.array([0.1, 0.9])
         y = np.array([0, 1])
-        expected = legacy_ece(scores, y, method=method)
+        expected = plugin_ece(scores, y, granularity=granularity)
         scores, y = convert(scores), convert(y)
 
-        assert legacy_ece(scores, y, method=method) == pytest.approx(expected)
+        assert plugin_ece(scores, y, granularity=granularity) == pytest.approx(expected)
 
     @pytest.mark.parametrize("y_fixture", ["bool", "float", "int", "intnl", "str"])
     @pytest.mark.parametrize("y_scores_fixture", ["original", "original-2d"])
     @pytest.mark.parametrize(
-        ("method", "expected_ece"), [("bin", 0.036162213), ("label-bin", 0.086438357)]
+        ("granularity", "expected_ece"),
+        [("bin", 0.036162213), ("sample", 0.086438357)],
     )
     def test_fast_binary_ece(
         self,
-        method,
+        granularity,
         expected_ece,
         y_fixture,
         y_fixtures,
@@ -2257,7 +2471,7 @@ class TestECE:
                 y_scores[:, [0, 1]] = y_scores[:, [1, 0]]
 
         # Estimate the ECE
-        ece = legacy_ece(y_scores, y, method=method)
+        ece = plugin_ece(y_scores, y, granularity=granularity)
         assert ece == pytest.approx(expected_ece)
 
     @pytest.mark.parametrize(
@@ -2275,7 +2489,7 @@ class TestECE:
             scores, y = scores.tolist(), y.tolist()
         else:
             y = y[:, np.newaxis]
-        ece = legacy_ece(
+        ece = plugin_ece(
             scores,
             y,
             multi_class_method=multi_class_method,
@@ -2290,28 +2504,28 @@ class TestECE:
     )
     # Bin-level estimators are lower bounds, and V-ECE is noisier from cross-fitting
     @pytest.mark.parametrize(
-        ("correction", "method", "tolerances"),
+        ("estimator", "granularity", "tolerances"),
         [
             pytest.param(
-                "none",
-                "label-bin",
+                "plugin",
+                "sample",
                 {"sigmoid_stair": 1e-3, "sine_cube_root": 1e-3, "identity": 2.5e-2},
                 id="ece",
             ),
             pytest.param(
-                "none",
+                "plugin",
                 "bin",
                 {"sigmoid_stair": 2e-2, "sine_cube_root": 1e-3, "identity": 2.5e-2},
                 id="ece-bin",
             ),
             pytest.param(
-                "v-ece-khalib",
-                "label-bin",
+                "v-ece",
+                "sample",
                 {"sigmoid_stair": 5e-3, "sine_cube_root": 5e-3, "identity": 2.5e-2},
                 id="v-ece-label-bin",
             ),
             pytest.param(
-                "v-ece-khalib",
+                "v-ece",
                 "bin",
                 {"sigmoid_stair": 2e-2, "sine_cube_root": 5e-3, "identity": 2.5e-2},
                 id="v-ece-bin",
@@ -2324,8 +2538,8 @@ class TestECE:
         distortion_fun_name,
         y_scores_fixture_name,
         y_fixture_name,
-        correction,
-        method,
+        estimator,
+        granularity,
         tolerances,
     ):
         # Prepare the input data for the ECE estimation
@@ -2340,7 +2554,13 @@ class TestECE:
                 y_scores[:, [0, 1]] = y_scores[:, [1, 0]]
 
         # Estimate the ECE
-        ece = calibration_error(y_scores, y, method=method, correction=correction)
+        ece = calibration_error(
+            y_scores,
+            y,
+            estimator=estimator,
+            granularity=granularity,
+            calibrator="khiops",
+        )
         assert ece == pytest.approx(
             distorted_scores[distortion_fun_name]["theoretical_ece"],
             abs=tolerances[distortion_fun_name],
@@ -3022,7 +3242,7 @@ class TestKhalibClassifier:
         if train_mode == "slow":
             # Check the resulting ECE is in the nominal range
             y_scores_calib_test = cclf.predict_proba(x_test)
-            ece = legacy_ece(
+            ece = plugin_ece(
                 y_scores_calib_test, y_test, multi_class_method="top-label"
             )
             assert ece == pytest.approx(expected_ece, rel=1e-2)
@@ -3260,13 +3480,105 @@ class TestCalibrateBinary:
         with pytest.raises(ValueError, match=r"requires scores in \[0, 1\]"):
             calibrate_binary([0.5], histogram, force_edges=True)
 
-    def test_force_edges_rejects_unreachable_positive_rate(self):
+    @pytest.mark.parametrize(
+        ("only_positive", "expected"),
+        [
+            (False, [[0.0, 1.0], [0.5, 0.5], [1.0, 0.0]]),
+            (True, [1.0, 0.5, 0.0]),
+        ],
+    )
+    def test_force_edges_falls_back_when_positive_rate_is_unreachable(
+        self, only_positive, expected
+    ):
         # Only the pinned edge nodes remain, reaching a mean of 1/3, not 2/3
         histogram = Histogram.from_data_and_breakpoints(
             [0.0, 0.0, 1.0], [0.0, 0.5, 1.0], [1, 1, 0]
         )
-        with pytest.raises(ValueError, match="Cannot force the calibration edges"):
-            calibrate_binary([0.5], histogram, force_edges=True)
+        with pytest.warns(UserWarning, match="Falling back to force_edges=False"):
+            actual = calibrate_binary(
+                [0.0, 0.5, 1.0],
+                histogram,
+                force_edges=True,
+                only_positive=only_positive,
+            )
+        np.testing.assert_allclose(actual, expected, atol=1e-9)
+
+    def test_force_edges_optimizer_failure_retries_without_edges(self, monkeypatch):
+        histogram = Histogram.from_data_and_breakpoints(
+            [0.1, 0.9], [0.0, 0.5, 1.0], [0, 1]
+        )
+        original_minimize = khalib_main.minimize
+        calls = []
+
+        def fail_first_fit(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                return SimpleNamespace(success=False, message="test failure")
+            return original_minimize(*args, **kwargs)
+
+        monkeypatch.setattr(khalib_main, "minimize", fail_first_fit)
+        with pytest.warns(UserWarning, match="Falling back to force_edges=False"):
+            actual = calibrate_binary([0.25, 0.75], histogram)
+        assert len(calls) == 2
+        np.testing.assert_allclose(actual, [[0.8125, 0.1875], [0.1875, 0.8125]])
+
+    @pytest.mark.parametrize("force_edges", [False, True])
+    @pytest.mark.parametrize(
+        ("only_positive", "expected"),
+        [
+            (False, [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]),
+            (True, [0.0, 0.0, 1.0, 1.0]),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "result",
+        [
+            pytest.param(
+                SimpleNamespace(success=False, message="test failure"), id="failure"
+            ),
+            pytest.param(
+                SimpleNamespace(success=True, x=np.array([2.0, 2.0])),
+                id="invalid-solution",
+            ),
+        ],
+    )
+    def test_linear_optimizer_failure_falls_back_to_staircase(
+        self, monkeypatch, force_edges, only_positive, expected, result
+    ):
+        histogram = Histogram.from_data_and_breakpoints(
+            [0.1, 0.9], [0.0, 0.5, 1.0], [0, 1]
+        )
+        monkeypatch.setattr(khalib_main, "minimize", lambda *args, **kwargs: result)
+        with pytest.warns(UserWarning, match="Falling back to") as recorded:
+            actual = calibrate_binary(
+                [0.1, 0.25, 0.75, 0.9],
+                histogram,
+                force_edges=force_edges,
+                only_positive=only_positive,
+            )
+        messages = [str(warning.message) for warning in recorded]
+        assert len(messages) == (2 if force_edges else 1)
+        if force_edges:
+            assert "Falling back to force_edges=False" in messages[0]
+        assert 'Falling back to method="khiops"' in messages[-1]
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_staircase_fallback_rejects_scores_in_empty_bins(self, monkeypatch):
+        histogram = Histogram.from_data_and_breakpoints(
+            [0.1, 0.9], [0.0, 0.2, 0.8, 1.0], [0, 1]
+        )
+        monkeypatch.setattr(
+            khalib_main,
+            "minimize",
+            lambda *args, **kwargs: SimpleNamespace(
+                success=False, message="test failure"
+            ),
+        )
+        with (
+            pytest.warns(UserWarning, match='Falling back to method="khiops"'),
+            pytest.raises(ValueError, match="scores in empty histogram bins"),
+        ):
+            calibrate_binary([0.5], histogram, force_edges=False)
 
     @pytest.mark.parametrize("method", ["khiops", "khiops-linear"])
     @pytest.mark.parametrize("only_positive", [False, True])

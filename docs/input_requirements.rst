@@ -21,8 +21,8 @@ This does not change the original scores used to calculate calibration error.
 
 Histogram construction requires at least one score. Binary calibration also
 accepts empty score arrays and returns empty probability arrays.
-Only V-ECE and reliability diagrams require scores in the range [0, 1];
-elsewhere finite scores outside histogram boundaries map to the nearest end bin.
+Calibration error and reliability diagrams require scores in the range [0, 1].
+Scores outside fitted histogram boundaries map to the nearest end bin.
 
 Labels
 ------

@@ -80,7 +80,8 @@ calib_classifier.fit(X_calib, y_calib)
 y_calib_scores_test = calib_classifier.predict_proba(X_test)[:, 1]
 
 # %% [markdown]
-# `calibration_error` reports cross-validated V-ECE by default; lower is better.
+# `calibration_error` reports cross-validated V-ECE with linear Khiops calibration
+# by default; lower is better.
 # ROC AUC measures ranking, not calibration.
 
 # %%
