@@ -368,6 +368,12 @@ def _validate_nonempty_bin_scores(histogram, y_scores, operation):
     return bin_indexes
 
 
+def _check_calibration_method(method):
+    methods = ["khiops-linear", "khiops"]
+    if not isinstance(method, str) or method not in methods:
+        raise ValueError(f"method must be in {methods}. It is '{method}'")
+
+
 def _fit_linear_curve(histogram, force_edges):
     """Fits a piecewise-linear positive-class calibration curve.
 
@@ -1746,7 +1752,7 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         Calibration method:
 
         - "khiops-linear": Piecewise-linear interpolation of the histogram bin
-          probabilities, as in `calibrate_binary` with ``linearize=True``.
+          probabilities, as described in `calibrate_binary`.
         - "khiops": Histogram bin probabilities (staircase calibration).
     force_edges : bool, default=True
         *"khiops-linear" only*: If ``True``, pins the calibrated probabilities to
@@ -1836,9 +1842,7 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             raise TypeError("'random_state' must not be a boolean.")
         if not isinstance(self.force_edges, (bool, np.bool_)):
             raise TypeError("'force_edges' must be a boolean.")
-        methods = ["khiops-linear", "khiops"]
-        if not isinstance(self.method, str) or self.method not in methods:
-            raise ValueError(f"method must be in {methods}. It is '{self.method}'")
+        _check_calibration_method(self.method)
         for name, values in (
             ("y", y),
             ("train_size", self.train_size),
@@ -2045,7 +2049,7 @@ def calibrate_binary(
     y_scores,
     histogram: Histogram,
     only_positive: bool = False,
-    linearize: bool = True,
+    method: str = "khiops-linear",
     force_edges: bool = True,
 ):
     """Calibrates binary scores with a histogram.
@@ -2063,26 +2067,30 @@ def calibrate_binary(
     only_positive : bool, default=False
         If ``True``, returns a 1-D array of positive-class probabilities;
         otherwise returns a 2-D array of probabilities for both classes.
-    linearize : bool, default=True
-        If ``True``, interpolates linearly between the bin positive-class
-        probabilities, as described below. Otherwise, maps each score to the
-        positive-class probability of its bin.
+    method : {"khiops-linear", "khiops"}, default="khiops-linear"
+        Calibration method:
+
+        - "khiops-linear": Piecewise-linear calibration based on the
+          positive-class bin probabilities, as described below.
+        - "khiops": Maps each score to the positive-class probability of its
+          bin (staircase calibration).
     force_edges : bool, default=True
-        *Linearized calibration only*: If ``True``, also pins the calibrated
+        *"khiops-linear" only*: If ``True``, also pins the calibrated
         probability to 0 at score 0 and to 1 at score 1. Requires scores in
         [0, 1].
 
     Raises
     ------
     ValueError
-        If scores violate the :ref:`input-requirements`, the histogram lacks
-        binary target statistics or, when linearizing, score statistics, or
-        the calibration constraints are unsatisfiable. Without linearization,
-        also if scores map to empty bins.
+        If ``method`` is unsupported, scores violate the :ref:`input-requirements`,
+        or the histogram lacks binary target statistics. For "khiops-linear",
+        also if the histogram lacks score statistics or the calibration
+        constraints are unsatisfiable. For "khiops", also if scores map to
+        empty bins.
     RuntimeError
         If the linearization optimizer fails.
     TypeError
-        ``only_positive``, ``linearize``, or ``force_edges`` is not a boolean.
+        ``only_positive`` or ``force_edges`` is not a boolean.
 
     Notes
     -----
@@ -2091,7 +2099,7 @@ def calibrate_binary(
     The histogram must have target frequencies for two classes. Empty score
     arrays are accepted. See :ref:`input-requirements` for common score rules.
 
-    .. rubric:: Linearization
+    .. rubric:: Linear calibration
 
     The calibration curve is piecewise linear, with nodes at the mean score of
     each nonempty bin and flat tails beyond the outer nodes. Node probabilities
@@ -2108,30 +2116,31 @@ def calibrate_binary(
 
     .. rubric:: Bin lookup
 
-    Without linearization, finite scores outside the histogram range map to the
+    With ``method="khiops"``, finite scores outside the histogram range map to the
     nearest end bin. Scores mapping to empty bins are rejected.
     """
     # Check the inputs
     for name, value in (
         ("only_positive", only_positive),
-        ("linearize", linearize),
         ("force_edges", force_edges),
     ):
         if not isinstance(value, (bool, np.bool_)):
             raise TypeError(f"'{name}' must be a boolean.")
+    _check_calibration_method(method)
     y_scores = _as_1d_array(_as_score_array(y_scores, "y_scores"), "y_scores")
     if not histogram.classes or not histogram.target_freqs:
         raise ValueError("'histogram' must have target statistics.")
     if (n_classes := len(histogram.classes)) != 2:
         raise ValueError(f"'histogram' must have only 2 classes (it has {n_classes})")
-    if linearize and not len(histogram.score_means):
+    is_linear = method == "khiops-linear"
+    if is_linear and not len(histogram.score_means):
         raise ValueError(
             "'histogram' must have score statistics to linearize calibration; "
-            "build it with a factory method or use linearize=False."
+            'build it with a factory method or use method="khiops".'
         )
 
     # Map each score to its class probabilities
-    curve = _fit_linear_curve(histogram, force_edges) if linearize else None
+    curve = _fit_linear_curve(histogram, force_edges) if is_linear else None
     calibrated_probas = _map_binary_scores(y_scores, histogram, curve)
     if only_positive:
         return calibrated_probas[:, 1]
@@ -2210,9 +2219,9 @@ def build_reliability_diagram(
 
     .. rubric:: Linear calibration
 
-    The linear curve is fitted as in `calibrate_binary` with ``linearize=True``
-    and the given ``force_edges``. Without ``force_edges``, it has flat tails outside
-    its outer nodes.
+    The linear curve is fitted as in `calibrate_binary` with
+    ``method="khiops-linear"`` and the given ``force_edges``. Without
+    ``force_edges``, it has flat tails outside its outer nodes.
 
     .. rubric:: Figure lifecycle
 
@@ -2220,9 +2229,7 @@ def build_reliability_diagram(
     creating the base plot.
     """
     # Check the input parameters
-    methods = ["khiops-linear", "khiops"]
-    if not isinstance(method, str) or method not in methods:
-        raise ValueError(f"method must be in {methods}. It is '{method}'")
+    _check_calibration_method(method)
     if not isinstance(force_edges, (bool, np.bool_)):
         raise TypeError("'force_edges' must be a boolean.")
     for name, value in (

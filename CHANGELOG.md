@@ -6,7 +6,7 @@
 
 - Add beta-calibrated V-ECE to `calibration_error` via `correction="v-ece-beta"`.
 - Add piecewise-linear calibration through bin mean scores, preserving the calibration-sample
-  positive rate: `KhalibClassifier(method="khiops-linear")` and `calibrate_binary(linearize=True)`.
+  positive rate: `KhalibClassifier` and `calibrate_binary` both use `method="khiops-linear"`.
 - Add `force_edges` to `KhalibClassifier` and `calibrate_binary` to map scores 0 and 1 to
   probabilities 0 and 1 in linear calibration.
 - Add `force_edges` to `build_reliability_diagram`, enabled by default, to pin the linear
@@ -19,7 +19,7 @@
 
 - Rename the default `calibration_error` correction from `v-ece` to `v-ece-khalib`.
 - Use linear calibration by default in `KhalibClassifier` and `calibrate_binary`. Pass
-  `method="khiops"` or `linearize=False` for the previous piecewise-constant calibration.
+  `method="khiops"` for the previous piecewise-constant calibration.
 - Use linear calibration by default in `build_reliability_diagram`; pass `method="khiops"`
   for the previous staircase diagram.
 - Force calibration probabilities to 0 and 1 at scores 0 and 1 by default in

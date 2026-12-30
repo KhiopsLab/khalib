@@ -683,7 +683,7 @@ class TestHistogram:
         assert histogram.target_freqs == [(1, 0), (0, 1)]
         np.testing.assert_array_equal(histogram.vfind(scores).reshape(-1), [0, 1])
         np.testing.assert_array_equal(
-            calibrate_binary(scores, histogram, linearize=False),
+            calibrate_binary(scores, histogram, method="khiops"),
             [[1.0, 0.0], [0.0, 1.0]],
         )
 
@@ -1674,7 +1674,7 @@ class TestHistogram:
         assert histogram.freqs == [1, 1, 0]
         assert histogram.target_freqs == [(1, 0), (0, 1), (0, 0)]
         np.testing.assert_array_equal(
-            calibrate_binary(x, histogram, only_positive=True, linearize=False), [0, 1]
+            calibrate_binary(x, histogram, only_positive=True, method="khiops"), [0, 1]
         )
 
     @pytest.mark.parametrize("y_scores_fixture", ["original", "constant"])
@@ -2529,7 +2529,7 @@ class TestKhalibClassifier:
         scores = estimator.predict_proba(x)[:, 1]
         np.testing.assert_array_equal(
             calibrator.predict_proba(x),
-            calibrate_binary(scores, calibrator.histograms_[0], linearize=False),
+            calibrate_binary(scores, calibrator.histograms_[0], method="khiops"),
         )
 
     def test_linear_method_defaults_to_forced_edges(self):
@@ -3062,43 +3062,53 @@ def _sample_level_linear_fit(scores, histogram, force_edges):
 
 
 class TestCalibrateBinary:
-    @pytest.mark.parametrize("parameter", ["only_positive", "linearize", "force_edges"])
+    @pytest.mark.parametrize("method", ["invalid", False, True, None, ["khiops"]])
+    def test_rejects_invalid_method(self, method):
+        histogram = Histogram.from_data_and_breakpoints([0.1, 0.9], [0.0, 1.0], [0, 1])
+        with pytest.raises(
+            ValueError, match=r"method must be in \['khiops-linear', 'khiops'\]"
+        ):
+            calibrate_binary([0.1, 0.9], histogram, method=method)
+
+    @pytest.mark.parametrize("parameter", ["only_positive", "force_edges"])
     @pytest.mark.parametrize("value", ["yes", 1, None])
     def test_rejects_nonboolean_options(self, parameter, value):
         histogram = Histogram.from_data_and_breakpoints([0.1, 0.9], [0.0, 1.0], [0, 1])
         with pytest.raises(TypeError, match=f"'{parameter}' must be a boolean"):
             calibrate_binary([0.1, 0.9], histogram, **{parameter: value})
 
-    @pytest.mark.parametrize("linearize", [False, True])
+    @pytest.mark.parametrize("method", ["khiops", "khiops-linear"])
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("scores", [[], np.empty((0, 1))])
     def test_empty_scores_return_empty_probabilities(
-        self, linearize, only_positive, scores
+        self, method, only_positive, scores
     ):
         histogram = Histogram.from_data_and_breakpoints([0.1, 0.9], [0.0, 1.0], [0, 1])
         probabilities = calibrate_binary(
-            scores, histogram, only_positive=only_positive, linearize=linearize
+            scores, histogram, only_positive=only_positive, method=method
         )
         assert probabilities.shape == ((0,) if only_positive else (0, 2))
 
-    @pytest.mark.parametrize("linearize", [False, True])
+    @pytest.mark.parametrize("method", ["khiops", "khiops-linear"])
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("classes", [[], [0, 1]])
-    def test_rejects_missing_target_statistics(self, linearize, only_positive, classes):
+    def test_rejects_missing_target_statistics(self, method, only_positive, classes):
         histogram = Histogram(breakpoints=[0.0, 1.0], freqs=[2], classes=classes)
         with pytest.raises(ValueError, match="'histogram' must have target statistics"):
             calibrate_binary(
-                [0.5], histogram, only_positive=only_positive, linearize=linearize
+                [0.5], histogram, only_positive=only_positive, method=method
             )
 
     def test_linearize_rejects_missing_score_statistics(self):
         histogram = Histogram(
             breakpoints=[0.0, 1.0], freqs=[2], target_freqs=[(1, 1)], classes=[0, 1]
         )
-        with pytest.raises(ValueError, match="must have score statistics"):
+        with pytest.raises(
+            ValueError, match=r'must have score statistics.*use method="khiops"'
+        ):
             calibrate_binary([0.5], histogram)
         np.testing.assert_array_equal(
-            calibrate_binary([0.5], histogram, linearize=False), [[0.5, 0.5]]
+            calibrate_binary([0.5], histogram, method="khiops"), [[0.5, 0.5]]
         )
 
     @pytest.mark.parametrize("only_positive", [False, True])
@@ -3113,17 +3123,17 @@ class TestCalibrateBinary:
             calibrate_binary(scores, histogram, only_positive=only_positive)
 
     @pytest.mark.parametrize(
-        ("linearize", "name"), [(False, "values"), (True, "y_scores")]
+        ("method", "name"), [("khiops", "values"), ("khiops-linear", "y_scores")]
     )
     @pytest.mark.parametrize("value", [-np.inf, np.inf])
     @pytest.mark.parametrize("dtype", [float, object])
-    def test_rejects_infinite_scores(self, linearize, name, value, dtype):
+    def test_rejects_infinite_scores(self, method, name, value, dtype):
         histogram = Histogram.from_data_and_breakpoints(
             [0.1, 0.9], [0.0, 0.5, 1.0], [0, 1]
         )
         scores = np.array([0.1, value], dtype=dtype)
         with pytest.raises(ValueError, match=f"'{name}' must not contain infinite"):
-            calibrate_binary(scores, histogram, linearize=linearize)
+            calibrate_binary(scores, histogram, method=method)
 
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("as_column", [False, True])
@@ -3143,7 +3153,7 @@ class TestCalibrateBinary:
             ),
         ):
             calibrate_binary(
-                scores, histogram, only_positive=only_positive, linearize=False
+                scores, histogram, only_positive=only_positive, method="khiops"
             )
 
     @pytest.mark.parametrize("only_positive", [False, True])
@@ -3161,7 +3171,7 @@ class TestCalibrateBinary:
         )
         np.testing.assert_array_equal(
             calibrate_binary(
-                scores, histogram, only_positive=only_positive, linearize=False
+                scores, histogram, only_positive=only_positive, method="khiops"
             ),
             expected,
         )
@@ -3225,7 +3235,7 @@ class TestCalibrateBinary:
             scores, histogram, force_edges
         )
         targets = calibrate_binary(
-            scores, histogram, only_positive=True, linearize=False
+            scores, histogram, only_positive=True, method="khiops"
         )
         loss = np.mean((probabilities - targets) ** 2)
         expected_loss = np.mean(
@@ -3258,17 +3268,17 @@ class TestCalibrateBinary:
         with pytest.raises(ValueError, match="Cannot force the calibration edges"):
             calibrate_binary([0.5], histogram, force_edges=True)
 
-    @pytest.mark.parametrize("linearize", [False, True])
+    @pytest.mark.parametrize("method", ["khiops", "khiops-linear"])
     @pytest.mark.parametrize("only_positive", [False, True])
     @pytest.mark.parametrize("as_list", [False, True])
     @pytest.mark.parametrize("dtype", [float, object])
-    def test_vector_inputs(self, linearize, only_positive, as_list, dtype):
+    def test_vector_inputs(self, method, only_positive, as_list, dtype):
         # Compare lists and single-column inputs with vector calibration
         scores = np.array([0.1, 0.3, 0.9])
         histogram = Histogram.from_data_and_breakpoints(
             [0.1, 0.2, 0.8, 0.9], [0.0, 0.5, 1.0], [0, 1, 0, 1]
         )
-        options = {"only_positive": only_positive, "linearize": linearize}
+        options = {"only_positive": only_positive, "method": method}
         expected = calibrate_binary(scores, histogram, **options)
         scores = scores.astype(dtype)
         scores = scores.tolist() if as_list else scores[:, np.newaxis]
@@ -3401,7 +3411,7 @@ class TestReliabilityDiagram:
                 points[:, 0],
                 histogram,
                 only_positive=True,
-                linearize=method == "khiops-linear",
+                method=method,
                 force_edges=force_edges,
             )
             np.testing.assert_allclose(points[:, 1], expected)
@@ -3651,7 +3661,7 @@ class TestDiracHeuristic:
         )
         hist = Histogram.from_data(y_scores, y=y)
         y_scores_calib = calibrate_binary(
-            y_scores, hist, only_positive=True, linearize=False
+            y_scores, hist, only_positive=True, method="khiops"
         )
         uhist = Histogram.from_data(y_scores_calib, use_finest=True)
         assert compute_dirac_indexes(uhist, 1e-06) == [True, False, True, False, True]

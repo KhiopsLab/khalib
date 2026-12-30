@@ -108,8 +108,9 @@ _ = khalib.build_reliability_diagram(y_calib_scores_test, y_test)
 # ## Optional: Histogram + `calibrate_binary`
 #
 # If you already have scores or want to inspect Khiops' bins, build a `Histogram` and
-# calibrate directly with `calibrate_binary`. To map each bin to its constant
-# positive-class frequency, pass `linearize=False`.
+# calibrate directly with `calibrate_binary`. Both methods use the same histogram:
+# `method="khiops-linear"` (the default) fits a piecewise-linear curve, while
+# `method="khiops"` maps each bin to its constant positive-class frequency.
 
 # %%
 # First, we compute scores on the calibration split and build a supervised histogram
@@ -118,13 +119,13 @@ y_scores_calib = classifier.predict_proba(X_calib)[:, 1]
 hist = khalib.Histogram.from_data(y_scores_calib, y=y_calib)
 
 # %% [markdown]
-# ### Results with `linearize=True`
+# ### Results with `method="khiops-linear"`
 #
 # Apply the default piecewise-linear mapping and compare with the raw test scores.
 
 # %%
 calib_hist_y_test_scores = khalib.calibrate_binary(
-    y_scores_test, hist, only_positive=True, linearize=True
+    y_scores_test, hist, only_positive=True, method="khiops-linear"
 )
 
 calib_hist_ece_test = khalib.calibration_error(calib_hist_y_test_scores, y=y_test)
@@ -140,13 +141,13 @@ print(
 _ = khalib.build_reliability_diagram(calib_hist_y_test_scores, y_test)
 
 # %% [markdown]
-# ### Results with `linearize=False`
+# ### Results with `method="khiops"`
 #
 # Use one probability per bin and compare with the same raw test scores.
 
 # %%
 calib_step_y_test_scores = khalib.calibrate_binary(
-    y_scores_test, hist, only_positive=True, linearize=False
+    y_scores_test, hist, only_positive=True, method="khiops"
 )
 
 calib_step_ece_test = khalib.calibration_error(calib_step_y_test_scores, y=y_test)
