@@ -13,12 +13,16 @@ Scores must be real numeric values representable as finite floats. Booleans,
 numeric strings, complex values (even with zero imaginary part), missing values
 (including NaN and pandas NA), infinities, and sparse matrices are not supported.
 Numeric object arrays are accepted when their elements satisfy these rules.
-Integer scores retain exact comparisons during histogram bin lookup.
+Integer scores retain exact comparisons during manual, equal-frequency, and
+equal-width histogram bin lookup. Histograms built with Khiops
+normalize lookup scores as Khiops does: round to ten significant digits with ties
+away from zero, convert magnitudes below 1e-100 to zero, and clip to [-1e100, 1e100].
+This does not change the original scores used to calculate calibration error.
 
 Histogram construction requires at least one score. Binary calibration also
 accepts empty score arrays and returns empty probability arrays.
-Only V-ECE and reliability diagrams require scores in the range [0, 1];
-elsewhere finite scores outside histogram boundaries map to the nearest end bin.
+Calibration error and reliability diagrams require scores in the range [0, 1].
+Scores outside fitted histogram boundaries map to the nearest end bin.
 
 Labels
 ------
@@ -34,7 +38,9 @@ calibration labels must exactly match the fitted estimator's classes.
 Histogram fields
 ----------------
 
-Breakpoints must contain at least two finite, strictly increasing real values.
+Breakpoints must contain at least two finite, increasing real values. The first
+two may coincide, representing a first bin closed at both ends with a single value;
+all subsequent breakpoints must be strictly increasing.
 Python integers may exceed the floating-point range; NumPy integer endpoints are
 stored as Python integers.
 

@@ -10,6 +10,7 @@ import warnings
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ from khiops.core.internals.runner import KhiopsLocalRunner
 from khiops.sklearn import KhiopsClassifier
 from matplotlib import pyplot as plt
 from matplotlib.ticker import LogLocator
+from scipy.optimize import LinearConstraint, minimize
 from scipy.sparse import issparse
 from sklearn.base import BaseEstimator, ClassifierMixin, MetaEstimatorMixin, clone
 from sklearn.exceptions import NotFittedError
@@ -31,6 +33,12 @@ from sklearn.utils.validation import check_consistent_length, check_is_fitted
 khiops_single_core_runner: KhiopsLocalRunner | None = None
 _khiops_runner_lock = threading.RLock()
 _OMPI_BTL_ENV = "OMPI_MCA_btl"
+_SCORE_STATS = (
+    "score_means",
+    "score_ranges",
+    "score_lower_moments",
+    "score_upper_moments",
+)
 
 
 def build_single_core_khiops_runner():
@@ -45,6 +53,11 @@ def build_single_core_khiops_runner():
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings(action="ignore", message=".*Too few cores:.*")
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Sample datasets location does not exist \(",
+                    category=UserWarning,
+                )
                 global khiops_single_core_runner
                 khiops_single_core_runner = KhiopsLocalRunner()
         finally:
@@ -65,7 +78,13 @@ def single_core_khiops_runner():
         try:
             if khiops_single_core_runner is None:
                 build_single_core_khiops_runner()
-            default_runner = kh.get_runner()
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Sample datasets location does not exist \(",
+                    category=UserWarning,
+                )
+                default_runner = kh.get_runner()
             kh.set_runner(khiops_single_core_runner)
             try:
                 yield
@@ -176,6 +195,17 @@ def _validate_max_bins(max_bins):
     return int(max_bins)
 
 
+def _normalize_khiops_scores(values):
+    """Matches Khiops' ten-digit rounding, underflow, and range clipping."""
+    values = np.asarray(values)
+    with localcontext(prec=10, rounding=ROUND_HALF_UP):
+        normalized = [
+            float(+Decimal(str(value))) if abs(value) >= 1e-100 else 0.0
+            for value in values.flat
+        ]
+    return np.clip(np.array(normalized).reshape(values.shape), -1e100, 1e100)
+
+
 def _find_bin_indexes(breakpoints, values):
     """Finds left-open, right-closed bins with exact integer comparisons."""
     values = np.asarray(values)
@@ -246,6 +276,84 @@ def _equal_frequency_histogram(x, n_bins):
     return freqs.tolist(), edges
 
 
+def _equal_width_histogram(x, n_bins):
+    """Returns counts and equally spaced edges over the observed score range."""
+    lower, upper = x[[x.argmin(), x.argmax()]].tolist()
+    if lower == upper:
+        return _equal_frequency_histogram(x, 1)
+
+    # Interpolate without overflowing the span or rounding integer endpoints.
+    edges = [lower]
+    span = upper - lower
+    for i in range(1, n_bins):
+        if isinstance(lower, int) and isinstance(upper, int):
+            numerator = lower * (n_bins - i) + upper * i
+            edge = (
+                numerator // n_bins if numerator % n_bins == 0 else numerator / n_bins
+            )
+        elif math.isfinite(span):
+            edge = lower + span * (i / n_bins)
+        else:
+            edge = lower * (1 - i / n_bins) + upper * (i / n_bins)
+        if edges[-1] < edge < upper:
+            edges.append(edge)
+    edges.append(upper)
+    bin_indexes = _find_bin_indexes(edges, x)
+    freqs = np.bincount(bin_indexes, minlength=len(edges) - 1)
+    return freqs.tolist(), edges
+
+
+def _compute_score_stats(x, freqs):
+    """Computes per-bin score means, ranges, and one-sided deviation moments.
+
+    Sorted scores are assigned to consecutive bins by their frequencies, which
+    matches every factory's monotone bin lookup.
+    """
+    # Assign the sorted scores to consecutive bins
+    counts = np.asarray(freqs, dtype=np.intp)
+    n_bins = len(counts)
+    scores = np.asarray(x, dtype=float)[np.argsort(x, kind="stable")]
+    bin_indexes = np.repeat(np.arange(n_bins), counts)
+    ends = np.cumsum(counts)
+    nonempty = counts > 0
+    mins = np.zeros(n_bins)
+    maxs = np.zeros(n_bins)
+    mins[nonempty] = scores[ends[nonempty] - counts[nonempty]]
+    maxs[nonempty] = scores[ends[nonempty] - 1]
+
+    # Average scaled scores to avoid overflow; clip rounding into the bin range
+    means = np.bincount(
+        bin_indexes, weights=scores / counts[bin_indexes], minlength=n_bins
+    )
+    means = np.clip(means, mins, maxs)
+
+    # Accumulate deviations from the mean on each side; huge ranges may overflow
+    sample_means = means[bin_indexes]
+    is_lower = scores <= sample_means
+    with np.errstate(over="ignore"):
+        deviations = np.abs(scores - sample_means)
+        squared_deviations = deviations**2
+    moments = []
+    for side in (is_lower, ~is_lower):
+        side_moments = [
+            np.bincount(bin_indexes[side], weights=weights, minlength=n_bins)
+            for weights in (None, deviations[side], squared_deviations[side])
+        ]
+        moments.append(
+            [
+                (int(n), float(s1), float(s2))
+                for n, s1, s2 in zip(*side_moments, strict=True)
+            ]
+        )
+
+    return {
+        "score_means": means.tolist(),
+        "score_ranges": list(zip(mins.tolist(), maxs.tolist(), strict=True)),
+        "score_lower_moments": moments[0],
+        "score_upper_moments": moments[1],
+    }
+
+
 def _validate_nonempty_bin_scores(histogram, y_scores, operation):
     """Rejects score samples that map to empty bins."""
     bin_indexes = histogram.vfind(y_scores)
@@ -257,6 +365,163 @@ def _validate_nonempty_bin_scores(histogram, y_scores, operation):
             f"bin indices {bin_indexes[empty_bin_samples].tolist()}."
         )
     return bin_indexes
+
+
+def _check_calibration_method(method):
+    methods = ["khiops-linear", "khiops"]
+    if not isinstance(method, str) or method not in methods:
+        raise ValueError(f"method must be in {methods}. It is '{method}'")
+
+
+class _LinearCalibrationInfeasibleError(ValueError):
+    """The linear calibration constraints have no solution."""
+
+
+class _LinearCalibrationOptimizationError(RuntimeError):
+    """The linear calibration optimizer failed to find a valid solution."""
+
+
+def _fit_linear_curve(histogram, force_edges):
+    """Fits a piecewise-linear positive-class calibration curve.
+
+    Nodes sit at the distinct nonempty-bin score means, plus 0 and 1 when
+    ``force_edges`` is set. Node probabilities minimize the squared deviation
+    from the staircase calibration over the histogram scores, subject to [0, 1]
+    bounds, a mean prediction equal to the positive rate, and pinned edges. The
+    least-squares terms are computed exactly from the score moments.
+    """
+    # Collect the statistics of the nonempty bins
+    freqs = np.asarray(histogram.freqs, dtype=float)
+    nonempty = np.flatnonzero(freqs > 0)
+    total = freqs.sum()
+    means = np.asarray(histogram.score_means, dtype=float)[nonempty]
+    ranges = np.asarray(histogram.score_ranges, dtype=float)[nonempty]
+    lower = np.asarray(histogram.score_lower_moments, dtype=float)[nonempty]
+    upper = np.asarray(histogram.score_upper_moments, dtype=float)[nonempty]
+    targets = np.asarray(histogram.target_probas, dtype=float)[nonempty, 1]
+    positive_rate = np.asarray(histogram.target_freqs, dtype=float)[:, 1].sum() / total
+    if not (np.isfinite(lower).all() and np.isfinite(upper).all()):
+        raise ValueError(
+            "Cannot linearize calibration: score deviations in 'histogram' exceed "
+            "the floating-point range."
+        )
+    if force_edges and (ranges[:, 0].min() < 0 or ranges[:, 1].max() > 1):
+        raise ValueError(
+            "'force_edges' requires scores in [0, 1], but the histogram scores "
+            f"span [{ranges[:, 0].min()}, {ranges[:, 1].max()}]."
+        )
+
+    # Place the nodes at the distinct bin means and, if forced, at the edges
+    nodes = np.unique(np.concatenate(([0.0, 1.0], means)) if force_edges else means)
+    if (n_nodes := len(nodes)) == 1:
+        return nodes, np.array([positive_rate])
+
+    # Accumulate the least-squares terms of each side of each bin mean
+    # A side at distance d from its own node interpolates toward the neighbor node
+    # at distance L with weight d / L; sides beyond the outer nodes stay flat.
+    gram = np.zeros((n_nodes, n_nodes))
+    linear = np.zeros(n_nodes)
+    mean_weights = np.zeros(n_nodes)
+    for node, target, *side_moments in zip(
+        np.searchsorted(nodes, means), targets, lower, upper, strict=True
+    ):
+        for adjacent, (n, deviation_sum, squared_sum) in zip(
+            (node - 1, node + 1), side_moments, strict=True
+        ):
+            neighbor, weight_sum, squared_weight_sum = node, 0.0, 0.0
+            if 0 <= adjacent < n_nodes:
+                neighbor = adjacent
+                length = abs(nodes[neighbor] - nodes[node])
+                weight_sum = min(max(deviation_sum / length, 0.0), n)
+                squared_weight_sum = min(
+                    max(squared_sum / length / length, 2 * weight_sum - n, 0.0),
+                    weight_sum,
+                )
+            cross_sum = weight_sum - squared_weight_sum
+            gram[node, node] += n - weight_sum - cross_sum
+            gram[neighbor, neighbor] += squared_weight_sum
+            gram[node, neighbor] += cross_sum
+            gram[neighbor, node] += cross_sum
+            linear[node] += target * (n - weight_sum)
+            linear[neighbor] += target * weight_sum
+            mean_weights[node] += n - weight_sum
+            mean_weights[neighbor] += weight_sum
+    gram /= total
+    linear /= total
+    mean_weights /= total
+
+    # Pin the edges and check that the positive rate remains reachable
+    node_probas = np.zeros(n_nodes)
+    free = np.ones(n_nodes, dtype=bool)
+    if force_edges:
+        free[[0, -1]] = False
+        node_probas[-1] = 1.0
+        lowest = mean_weights[-1]
+        highest = lowest + mean_weights[free].sum()
+        if not lowest - 1e-9 <= positive_rate <= highest + 1e-9:
+            raise _LinearCalibrationInfeasibleError(
+                "Cannot force the calibration edges: the positive rate "
+                f"{positive_rate:.6g} is outside the reachable mean range "
+                f"[{lowest:.6g}, {highest:.6g}]."
+            )
+        if not free.any():
+            return nodes, node_probas
+
+    # Minimize the squared deviation over the free nodes from a feasible start
+    free_gram = gram[np.ix_(free, free)]
+    free_linear = linear[free] - gram[np.ix_(free, ~free)] @ node_probas[~free]
+    free_mean_weights = mean_weights[free]
+    free_rate = positive_rate - mean_weights[~free] @ node_probas[~free]
+    weight_total = free_mean_weights.sum()
+    start = free_rate / weight_total if weight_total > 0 else positive_rate
+    initial_probas = np.full(free.sum(), min(max(start, 0.0), 1.0))
+
+    def objective(probas):
+        product = free_gram @ probas
+        return 0.5 * probas @ product - free_linear @ probas, product - free_linear
+
+    result = minimize(
+        objective,
+        initial_probas,
+        jac=True,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * len(initial_probas),
+        constraints=[
+            LinearConstraint(free_mean_weights[np.newaxis], free_rate, free_rate)
+        ],
+        options={"ftol": 1e-12, "maxiter": 1000},
+    )
+    if not result.success:
+        raise _LinearCalibrationOptimizationError(
+            f"Linear calibration optimization failed: {result.message}"
+        )
+    probas = result.x
+    if (
+        not np.isfinite(probas).all()
+        or np.any((probas < -1e-9) | (probas > 1 + 1e-9))
+        or abs(free_mean_weights @ probas - free_rate) > 1e-9
+    ):
+        raise _LinearCalibrationOptimizationError(
+            "Linear calibration optimization violated its probability or "
+            "positive-rate constraints."
+        )
+    node_probas[free] = np.clip(probas, 0.0, 1.0)
+    return nodes, node_probas
+
+
+def _map_binary_scores(y_scores, histogram, curve):
+    """Maps validated 1-D scores to binary class probabilities."""
+    # Interpolate the positive-class curve when calibration is linearized
+    if curve is not None:
+        _check_no_infinite_values(y_scores, "y_scores")
+        positive_probas = np.interp(np.asarray(y_scores, dtype=float), *curve)
+        return np.column_stack((1 - positive_probas, positive_probas))
+
+    # Otherwise look up the staircase probabilities of nonempty bins
+    bin_indexes = _validate_nonempty_bin_scores(
+        histogram, y_scores, operation="calibrate"
+    )
+    return np.asarray(histogram.target_probas)[bin_indexes]
 
 
 def _get_decision_function_shape(estimator):
@@ -302,7 +567,7 @@ class Histogram:
     Attributes
     ----------
     breakpoints : list[float]
-        Strictly increasing bin breakpoints.
+        Increasing bin breakpoints; the first two may coincide for a singleton bin.
     freqs : list of float
         Finite, nonnegative bin frequencies.
     densities : list[float]
@@ -314,26 +579,52 @@ class Histogram:
         length as :paramref:`classes`.
     target_probas : list[tuple], optional
         Target conditional probabilities per bin, in class order.
+    score_means : list[float], optional
+        Mean score per bin; ``0.0`` for empty bins.
+    score_ranges : list[tuple], optional
+        ``(min, max)`` score per bin; ``(0.0, 0.0)`` for empty bins.
+    score_lower_moments : list[tuple], optional
+        ``(n, sum(m - s), sum((m - s)**2))`` per bin over the ``n`` scores ``s``
+        at or below the bin mean ``m``; zeros for empty bins.
+    score_upper_moments : list[tuple], optional
+        ``(n, sum(s - m), sum((s - m)**2))`` per bin over the ``n`` scores ``s``
+        above the bin mean ``m``; zeros for empty bins.
 
     Raises
     ------
     ValueError
         If fields violate the :ref:`input-requirements`, have inconsistent
-        dimensions, or target frequencies do not sum to their bin frequency.
+        dimensions, target frequencies do not sum to their bin frequency, or
+        score statistics are incomplete or inconsistent.
 
     Notes
     -----
+    .. rubric:: Score statistics
+
+    The factory methods compute the score statistics, which `calibrate_binary`
+    and `KhalibClassifier` use to linearize calibration. Manual histograms must
+    supply all four score fields or none. Means, ranges, and deviation sums are
+    floats, even for integer scores. In nonempty bins, the side counts sum to the
+    bin frequency, the lower side is nonempty, the mean lies within the score
+    range, and score ranges are ordered across bins. Deviation sums may be
+    infinite when scores in a bin span more than the floating-point range. Score
+    ranges can exceed the bin breakpoints because of Khiops lookup rounding and
+    the clipping of out-of-range scores to the end bins.
+
     .. rubric:: Integer precision
 
     NumPy integer endpoints are stored as Python integers to avoid fixed-width
-    overflow. Integer scores and endpoints retain exact comparisons during lookup.
+    overflow. Integer scores and endpoints retain exact comparisons during lookup
+    for manual, equal-frequency, and equal-width histograms. Histograms built
+    with Khiops round lookup scores to ten significant digits,
+    convert magnitudes below 1e-100 to zero, and clip to [-1e100, 1e100].
 
     .. rubric:: Density limits
 
-    Positive infinite densities caused by overflow are capped at the largest
-    finite float. For capped bins, density times bin width no longer equals the
-    bin's probability mass. Widths exceeding the floating-point range are scaled
-    to preserve representable densities.
+    Positive infinite densities caused by overflow or a singleton first bin are
+    capped at the largest finite float. For capped bins, density times bin width
+    no longer equals the bin's probability mass. Widths exceeding the
+    floating-point range are scaled to preserve representable densities.
     """
 
     breakpoints: list[float]
@@ -342,6 +633,11 @@ class Histogram:
     target_freqs: list[tuple] = field(default_factory=list)
     classes: list = field(default_factory=list)
     target_probas: list[tuple] = field(init=False, default_factory=list)
+    score_means: list[float] = field(default_factory=list)
+    score_ranges: list[tuple] = field(default_factory=list)
+    score_lower_moments: list[tuple] = field(default_factory=list)
+    score_upper_moments: list[tuple] = field(default_factory=list)
+    _khiops_lookup: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def n_bins(self) -> int:
@@ -384,7 +680,9 @@ class Histogram:
             - "eq-freq": Equal-frequency quantile bins, with boundaries midway
               between adjacent distinct scores. Tied scores stay in the same bin,
               so bin counts can differ.
-            - "eq-width": Equal-width bins.
+            - "eq-width": Equal-width bins spanning the observed score range.
+              Empty bins are retained; duplicate edges caused by limited
+              floating-point precision are merged.
 
             For "eq-freq" and "eq-width", ``y`` does not affect bin boundaries.
         max_bins : int, default=0
@@ -395,8 +693,8 @@ class Histogram:
             - For "eq-freq" or "eq-width": a maximum of 10 bins.
         use_finest : bool, default=False
             *Unsupervised 'khiops' histogram only*: If ``True``, builds the finest
-            histogram instead of the most interpretable one. If no histogram has an
-            information rate of 100, uses the last histogram.
+            histogram instead of the most interpretable one. If the Khiops report
+            does not provide an interpretable histogram number, uses the last one.
 
         Returns
         -------
@@ -424,20 +722,20 @@ class Histogram:
         if x.size == 0:
             raise ValueError("'x' must contain at least one sample.")
 
-        # Validate and translate the binning method to its Khiops name
-        khiops_methods = {
-            "khiops": "MODL",
-            "eq-freq": "EqualFrequency",
-            "eq-width": "EqualWidth",
-        }
-        if not isinstance(method, str) or method not in khiops_methods:
-            raise ValueError(
-                f"method must be in {list(khiops_methods)}. It is '{method}'"
+        # Build fixed-bin histograms locally.
+        methods = ["khiops", "eq-freq", "eq-width"]
+        if not isinstance(method, str) or method not in methods:
+            raise ValueError(f"method must be in {methods}. It is '{method}'")
+        if method != "khiops":
+            build_histogram = (
+                _equal_frequency_histogram
+                if method == "eq-freq"
+                else _equal_width_histogram
             )
-        if method == "eq-freq":
-            freqs, breakpoints = _equal_frequency_histogram(x, max_bins or 10)
+            freqs, breakpoints = build_histogram(x, max_bins or 10)
+            score_stats = _compute_score_stats(x, freqs)
             if y is None:
-                return cls(breakpoints=breakpoints, freqs=freqs)
+                return cls(breakpoints=breakpoints, freqs=freqs, **score_stats)
             le = LabelEncoder().fit(y)
             bin_indexes = _find_bin_indexes(breakpoints, x)
             target_freqs = _count_target_frequencies(
@@ -448,12 +746,8 @@ class Histogram:
                 freqs=freqs,
                 target_freqs=target_freqs,
                 classes=le.classes_.tolist(),
+                **score_stats,
             )
-        khiops_method = khiops_methods[method]
-
-        # Supplying a target would make Khiops ignore equal-width binning
-        y_khiops = y if method == "khiops" else None
-
         # Create Khiops dictionary
         kdom = kh.DictionaryDomain()
         kdic = kh.Dictionary()
@@ -463,7 +757,7 @@ class Histogram:
         var.name = "x"
         var.type = "Numerical"
         kdic.add_variable(var)
-        if y_khiops is not None:
+        if y is not None:
             var = kh.Variable()
             var.name = "y"
             var.type = "Categorical"
@@ -482,8 +776,8 @@ class Histogram:
 
             # Create data table file for khiops
             df_spec = {"x": x}
-            if y_khiops is not None:
-                df_spec["y"] = y_khiops
+            if y is not None:
+                df_spec["y"] = y
             output_df = pd.DataFrame(df_spec)
             output_table_path = f"{work_dir}/hist-data.txt"
             output_df.to_csv(output_table_path, sep="\t", index=False)
@@ -499,13 +793,13 @@ class Histogram:
                 kdom,
                 "scores",
                 output_table_path,
-                "y" if y_khiops is not None else "",
+                "y" if y is not None else "",
                 f"{work_dir}/report.khj",
                 sample_percentage=100,
                 field_separator="\t",
                 header_line=True,
                 max_trees=0,
-                discretization_method=khiops_method,
+                discretization_method="MODL",
                 max_parts=max_bins,
                 do_data_preparation_only=True,
             )
@@ -547,37 +841,32 @@ class Histogram:
                 ]
             # Unsupervised khiops execution
             else:
-                # Case 'eq-width'
-                if score_stats.modl_histograms is None:
-                    # Create the breakpoints
-                    breakpoints = [
-                        part.lower_bound for part in dg.dimensions[0].partition
-                    ]
-                    breakpoints.append(dg.dimensions[0].partition[-1].upper_bound)
-
-                    # Recover the frequencies
-                    freqs = dg.frequencies.copy()
-                # Case 'khiops': Recover the histogram from the modl_histogram field
+                if use_finest:
+                    histogram_index = -1
                 else:
-                    if use_finest:
-                        histogram_index = -1
-                    elif 100 in score_stats.modl_histograms.information_rates:
-                        histogram_index = (
-                            score_stats.modl_histograms.information_rates.index(100)
-                        )
-                    else:
-                        histogram_index = -1
-                    breakpoints = score_stats.modl_histograms.histograms[
-                        histogram_index
-                    ].bounds
-                    freqs = score_stats.modl_histograms.histograms[
-                        histogram_index
-                    ].frequencies
+                    interpretable_histogram_number = getattr(
+                        score_stats.modl_histograms,
+                        "interpretable_histogram_number",
+                        None,
+                    )
+                    histogram_index = (
+                        interpretable_histogram_number - 1
+                        if interpretable_histogram_number is not None
+                        else -1
+                    )
+                breakpoints = score_stats.modl_histograms.histograms[
+                    histogram_index
+                ].bounds
+                freqs = score_stats.modl_histograms.histograms[
+                    histogram_index
+                ].frequencies
 
                 # Compute the supervised fields if y was provided
                 if y is not None:
                     y_indexes = le.transform(y)
-                    x_bin_indexes = _find_bin_indexes(breakpoints, x)
+                    x_bin_indexes = _find_bin_indexes(
+                        breakpoints, _normalize_khiops_scores(x)
+                    )
                     target_freqs = _count_target_frequencies(
                         x_bin_indexes, y_indexes, len(breakpoints) - 1, len(le.classes_)
                     )
@@ -604,12 +893,15 @@ class Histogram:
             elif y is not None:
                 target_freqs = [tuple(np.unique(y, return_counts=True)[1].tolist())]
 
-        return cls(
+        histogram = cls(
             breakpoints=breakpoints,
             freqs=freqs,
             target_freqs=target_freqs if y is not None else [],
             classes=le.classes_.tolist() if y is not None else [],
+            **_compute_score_stats(x, freqs),
         )
+        histogram._khiops_lookup = True
+        return histogram
 
     @classmethod
     def from_data_and_breakpoints(
@@ -622,7 +914,7 @@ class Histogram:
         x : array-like of shape (n_samples,) or (n_samples, 1)
             Values to discretize.
         breakpoints : list[float]
-            Strictly increasing bin edges.
+            Increasing bin edges; the first two may coincide for a singleton bin.
         y : array-like of shape (n_samples,) or (n_samples, 1), optional
             Target values corresponding to ``x``.
 
@@ -653,12 +945,13 @@ class Histogram:
             if (left := breakpoints[i]) > breakpoints[i + 1]:
                 raise ValueError(f"Breakpoint at index {i} is not sorted: {left}")
 
-        # Initialize the breakpoints and bin frequencies
+        # Initialize the breakpoints, bin frequencies, and score statistics
         x_bin_indexes = _find_bin_indexes(breakpoints, x)
         freqs = np.bincount(x_bin_indexes, minlength=len(breakpoints) - 1).tolist()
+        score_stats = _compute_score_stats(x, freqs)
 
         if y is None:
-            return cls(breakpoints=breakpoints, freqs=freqs)
+            return cls(breakpoints=breakpoints, freqs=freqs, **score_stats)
         else:
             # Obtain the class indexes of y
             le = LabelEncoder().fit(y)
@@ -674,11 +967,12 @@ class Histogram:
                 freqs=freqs,
                 target_freqs=target_freqs,
                 classes=le.classes_.tolist(),
+                **score_stats,
             )
 
     def __post_init__(self):
         # Reject complex inputs before comparisons or arithmetic can discard them
-        for name in ("breakpoints", "freqs", "target_freqs", "classes"):
+        for name in ("breakpoints", "freqs", "target_freqs", "classes", *_SCORE_STATS):
             _check_real_values(getattr(self, name), name)
         _check_no_missing_values(self.classes, "classes")
 
@@ -697,7 +991,8 @@ class Histogram:
             if not isinstance(breakpoint, int) and math.isinf(breakpoint):
                 raise ValueError(f"`breakpoints` contains infinity at index {i}.")
         for i in range(n_bins := len(self.breakpoints) - 1):
-            if (left := self.breakpoints[i]) >= (right := self.breakpoints[i + 1]):
+            left, right = self.breakpoints[i : i + 2]
+            if left > right or (i > 0 and left == right):
                 raise ValueError(
                     "`breakpoints` must be increasing, "
                     f"but at index {i} we have {left} >= {right}."
@@ -764,6 +1059,7 @@ class Histogram:
             raise ValueError("`freqs` must have a finite total frequency.")
         if total_freq == 0:
             raise ValueError("`freqs` must have a positive total frequency.")
+        self._check_score_stats()
 
         # Initialize the densities and target probabilities
         self.densities = []
@@ -771,7 +1067,9 @@ class Histogram:
             left, right = self.breakpoints[i : i + 2]
             probability = freq / total_freq
             # Halve finite endpoints when their difference would overflow
-            if (
+            if left == right:
+                density = math.inf if freq > 0 else 0.0
+            elif (
                 not isinstance(left, int)
                 and not isinstance(right, int)
                 and math.isfinite(left)
@@ -805,6 +1103,103 @@ class Histogram:
             # Initialize the target probabilities
             self.target_probas = target_probas
 
+    def _check_score_stats(self):
+        """Validates the optional per-bin score statistics."""
+        # Require all score statistics or none, with one entry per bin
+        provided = [name for name in _SCORE_STATS if len(getattr(self, name))]
+        if not provided:
+            return
+        if len(provided) != len(_SCORE_STATS):
+            missing = [name for name in _SCORE_STATS if name not in provided]
+            raise ValueError(
+                "Score statistics must be all provided or all omitted; "
+                f"missing {missing}."
+            )
+        for name in _SCORE_STATS:
+            if (n_entries := len(getattr(self, name))) != self.n_bins:
+                raise ValueError(
+                    f"`{name}` must have one entry per bin: "
+                    f"{n_entries} != {self.n_bins}"
+                )
+
+        # Check the shape and value domain of each bin's statistics
+        previous_max = None
+        for i, (freq, mean, score_range, lower, upper) in enumerate(
+            zip(
+                self.freqs,
+                *(getattr(self, name) for name in _SCORE_STATS),
+                strict=True,
+            )
+        ):
+            if len(score_range) != 2:
+                raise ValueError(
+                    f"`score_ranges` at bin index {i} must be a (min, max) pair."
+                )
+            for name, moments in (
+                ("score_lower_moments", lower),
+                ("score_upper_moments", upper),
+            ):
+                if len(moments) != 3:
+                    raise ValueError(
+                        f"`{name}` at bin index {i} must be an "
+                        "(n, deviation sum, squared deviation sum) triple."
+                    )
+            if not all(
+                isinstance(value, (int, np.integer)) or math.isfinite(value)
+                for value in (mean, *score_range, lower[0], upper[0])
+            ):
+                raise ValueError(
+                    "Score means, ranges, and counts must be finite, "
+                    f"but at bin index {i} they are not."
+                )
+            if any(math.isnan(value) for value in (*lower[1:], *upper[1:])):
+                raise ValueError(
+                    f"Score deviation sums must not be NaN at bin index {i}."
+                )
+            if any(value < 0 for value in (*lower, *upper)):
+                raise ValueError(
+                    "Score moment counts and deviation sums must be nonnegative, "
+                    f"but at bin index {i} they are not."
+                )
+
+            # Check consistency with the bin frequency and neighboring bins
+            side_total = lower[0] + upper[0]
+            exact = all(
+                isinstance(value, (int, np.integer))
+                for value in (lower[0], upper[0], freq)
+            )
+            if side_total != freq and (
+                exact or not math.isclose(side_total, freq, rel_tol=1e-9)
+            ):
+                raise ValueError(
+                    f"Score moment counts at bin index {i} sum different from the "
+                    f"bin frequency: {side_total} != {freq}"
+                )
+            if freq == 0:
+                if any(value != 0 for value in (mean, *score_range, *lower, *upper)):
+                    raise ValueError(
+                        f"Score statistics must be zero at empty bin index {i}."
+                    )
+                continue
+            low, high = score_range
+            if lower[0] == 0:
+                raise ValueError(
+                    "`score_lower_moments` must have a positive count in nonempty "
+                    f"bins, but at bin index {i} it is zero."
+                )
+            if not low <= mean <= high:
+                raise ValueError(
+                    f"`score_means` at bin index {i} must lie within its score "
+                    f"range: {mean} is not in [{low}, {high}]."
+                )
+            if previous_max is not None and low < previous_max:
+                raise ValueError(
+                    "`score_ranges` must be ordered across nonempty bins, but at "
+                    f"bin index {i} the minimum {low} is below the previous "
+                    f"maximum {previous_max}."
+                )
+            previous_max = high
+
     def find(self, value: float) -> int:
         """Returns the histogram bin index for a scalar value.
 
@@ -827,6 +1222,8 @@ class Histogram:
         if value.ndim != 0:
             raise ValueError("'value' must be a scalar.")
         _check_no_infinite_values(value, "value")
+        if self._khiops_lookup:
+            value = _normalize_khiops_scores(value)
         value = value.item()
         if isinstance(value, np.integer):
             value = int(value)
@@ -857,203 +1254,195 @@ class Histogram:
         """
         values = _as_score_array(values, "values")
         _check_no_infinite_values(values, "values")
+        if self._khiops_lookup:
+            values = _normalize_khiops_scores(values)
         return _find_bin_indexes(self.breakpoints, values)
 
 
 def calibration_error(
     y_scores,
     y,
-    method: str = "label-bin",
-    histogram_method: str = "khiops",
-    max_bins: int = 0,
-    multi_class_method: str = "top-label",
     *,
-    correction: str = "v-ece",
+    calibrator: str = "khiops-linear",
+    estimator: str = "v-ece",
+    granularity: str = "sample",
     n_splits: int = 5,
+    multi_class_method: str = "top-label",
+    max_bins: int = 0,
     random_state=0,
 ):
-    r"""Estimates calibration error via binning.
+    r"""Estimate calibration error using fitted calibrators.
 
-    By default, uses cross-validated V-ECE with ``method="label-bin"``. Set
-    ``correction="none"`` to use the in-sample ECE estimators. The default binning
-    method ``"khiops"`` builds a regularized histogram with pure target
-    distributions per bin.
+    The default is sample-level, cross-fitted V-ECE with linear Khiops calibration.
 
     Parameters
     ----------
     y_scores : array-like of shape (n_samples,) or (n_samples, n_classes)
-        Scores or probabilities. For binary ECE, the positive class is the second
-        distinct label in sorted order; for two-column binary scores, column 1
-        contains scores for that class, and single-column binary scores are also
-        accepted. For multiclass scores, columns correspond to the numerical or
-        lexicographical order of the labels in ``y``, with every class present in
-        ``y``.
+        Probabilities in [0, 1]. Binary inputs may also have one or two columns;
+        the last column represents the second label in sorted order. Multiclass
+        columns correspond to the sorted labels in ``y``.
     y : array-like of shape (n_samples,) or (n_samples, 1)
-        Target class labels.
-    method : {"label-bin", "bin"}, default="label-bin"
-        ECE estimation method. With ``correction="v-ece"``, selects either a
-        sample-wise label-bin direction or a uniform bin-level direction.
-    multi_class_method : {"top-label", "classwise"}, default="top-label"
-        Multiclass ECE estimation method:
-
-        - "top-label": Estimates ECE on the predicted-class confidence scores.
-          Ties select the first maximal score column.
-        - "classwise": Estimates one-vs-rest ECE per class and averages them
-          weighted by class prevalence in ``y``.
-    histogram_method : {"khiops", "eq-freq", "eq-width"}, default="khiops"
-        Histogram method:
-
-        - "khiops": Non-parametric regularized histogram method (MODL) that
-          partitions scores so the target distribution is constant within each bin.
-        - "eq-freq": Equal-frequency quantile bins, with boundaries midway
-          between adjacent distinct scores. Tied scores stay in the same bin, so
-          bin counts can differ.
-        - "eq-width": Equal-width bins.
-
-        For "eq-freq" and "eq-width", ``y`` does not affect bin boundaries.
-    max_bins : int, default=0
-        Upper bound on the number of bins; fewer bins are created when the data
-        or regularization supports fewer splits. ``0`` means:
-
-        - For "khiops": no limit on the number of bins.
-        - For "eq-freq" or "eq-width": a maximum of 10 bins.
-    correction : {"none", "v-ece"}, default="v-ece"
-        Selects the in-sample ECE estimator (``"none"``) or the cross-fitted
-        V-ECE heuristic (``"v-ece"``), which estimates directions from
-        fold-specific training histograms.
+        Target labels. Binary inputs require two distinct labels; all multiclass
+        score columns must have a corresponding label in ``y``. Top-label
+        estimation requires both correct and incorrect predictions.
+    calibrator : str, default="khiops-linear"
+        Calibration function estimated on the fitting data: ``"khiops-linear"``,
+        ``"khiops"``, ``"eq-freq"``, or ``"eq-width"``.
+        ``"khiops"`` and the equal-bin methods are piecewise constant;
+        ``"khiops-linear"`` uses `calibrate_binary` with its default edge
+        constraints. Equal-frequency bins keep tied scores together, whereas
+        equal-width bins have uniform widths.
+    estimator : {"plugin", "v-ece"}, default="v-ece"
+        Use fitted calibration probabilities directly, or use them to estimate
+        variational directions applied to held-out residuals [BBBJH26]_.
+    granularity : {"sample", "bin"}, default="sample"
+        Compare scores individually, or aggregate within fitted histogram bins.
+        Bin granularity is not available for linear calibration.
     n_splits : int, default=5
-        Number of shuffled, unstratified folds used by V-ECE.
+        Number of shuffled, unstratified folds. With ``1``, fit and evaluate on
+        the full sample; this is supported only for the plug-in estimator.
     random_state : int, RandomState instance or None, default=0
-        Random seed used to shuffle V-ECE folds.
+        Random seed used to shuffle folds; ignored when ``n_splits=1``.
+    multi_class_method : {"top-label", "classwise"}, default="top-label"
+        For multiclass inputs, estimate error on predicted-class confidence and
+        correctness, or average one-vs-rest errors weighted by class prevalence.
+    max_bins : int, default=0
+        Maximum number of bins. Zero means no limit for Khiops and 10 bins for
+        equal-frequency and equal-width methods. Must be zero for linear
+        calibration.
+    Returns
+    -------
+    float
+        Estimated calibration error.
 
     Raises
     ------
     ValueError
-        If inputs violate the :ref:`input-requirements` or the input
-        requirements described in Notes.
+        If an option is invalid, scores are outside [0, 1], labels and score
+        columns are inconsistent, or the data do not meet the estimator's
+        requirements.
     TypeError
-        ``random_state`` is a boolean.
+        If ``random_state`` is a boolean.
+    RuntimeError
+        If linear calibration optimization fails.
 
     Notes
     -----
     .. rubric:: Input requirements
 
-    Top-label ECE requires both correct and incorrect predictions, and classwise
-    ECE requires both positive and negative examples per class. With
-    ``correction="v-ece"``, scores must lie in [0, 1], ``multi_class_method``
-    must be ``"top-label"``, and ``n_splits`` must be an integer in
-    ``[2, n_samples]``. See :ref:`input-requirements` for common score, label,
-    and option rules.
+    Scores must be probabilities in :math:`[0, 1]`. Binary inputs require
+    exactly two distinct target labels; for two-column binary scores, the last
+    column represents the second label in sorted order. Multiclass score columns
+    must correspond to the sorted labels in ``y``. Top-label estimation requires
+    both correct and incorrect predictions. ``n_splits`` must not exceed the
+    number of samples; V-ECE requires at least two splits. Bin granularity is
+    available only for histogram calibrators, and ``max_bins`` must be zero for
+    linear calibration.
 
-    .. rubric:: In-sample ECE
+    .. rubric:: Plug-in estimators
 
-    The in-sample estimators described in [RCSM22]_ approximate the theoretical
-    calibration error:
-
-    .. math::
-        \mathbb{E}\left[ \left| \mathbb{P}\left[ Y = 1 | S \right] - S  \right| \right]
-
-    where :math:`(S, Y)` is a random vector in
-    :math:`[0, 1] \times \lbrace{0, 1\rbrace}`, :math:`S` represents the
-    normalized classifier score, and :math:`Y` is the target.
-
-    Let :math:`\lbrace {B_i} \rbrace _{i=1}^I` be a binning of :math:`[0,1]` and
-    :math:`\lbrace (s_n, y_n) \rbrace_{n=1}^N` be a sample drawn from :math:`(S, Y)`.
-
-    The **label-bin** ECE estimator is:
+    The estimators described in [RCSM22]_ approximate the expected calibration
+    error
 
     .. math::
-        \text{ECE}_{\text{lb}} = \frac{1}{N} \sum_{n=1}^N \sum_{i = 1}^I
-           \mathbb{1}_{s_n \in B_i} \left| s_n - \bar{y_i} \right|
+        \mathbb{E}\left[\left|\mathbb{P}[Y=1 \mid S]-S\right|\right],
 
-    where :math:`\bar{y_i}` is the sample mean of :math:`Y` in bin :math:`B_i`:
-
-    .. math::
-        \frac{\sum_{n=1}^N \mathbb{1}_{s_n \in B_i} \cdot y_n}{|B_i|}.
-
-    The **bin** ECE estimator is:
-
-    .. math::
-        \text{ECE}_{\text{bin}} = \sum_{i = 1}^I
-           \frac{\left| B_i \right| }{N} \left| \bar{s_i} - \bar{y_i} \right|
-
-    where :math:`\bar{y_i}` is as above, and :math:`\bar{s_i}` is the sample
-    mean of :math:`S` in bin :math:`B_i`:
+    where :math:`(S,Y)` is a random vector in
+    :math:`[0,1]\times\{0,1\}`. For each fold, a calibrator :math:`g` is fitted
+    on the training data. At sample granularity, the plug-in estimator is the
+    mean of :math:`|s_n-g(s_n)|` over held-out samples. At bin granularity,
+    held-out scores and fitted probabilities are aggregated within each
+    histogram bin before taking the absolute difference; this estimator is a
+    lower bound on the sample-granularity estimator for a fixed binning.
+    Fold-level plug-in errors are averaged equally, even when fold sizes differ.
+    With ``n_splits=1``, the same procedure fits and evaluates on the full
+    sample. Writing :math:`\mathcal{F}_m` for fold :math:`m`'s held-out samples
+    and :math:`g_{-m}` for its fitted calibrator, the sample-granularity
+    estimator is
 
     .. math::
-        \frac{\sum_{n=1}^N \mathbb{1}_{s_n \in B_i} \cdot s_n}{|B_i|}.
+        \frac{1}{M}\sum_{m=1}^M\frac{1}{|\mathcal{F}_m|}
+        \sum_{n\in\mathcal{F}_m}|s_n-g_{-m}(s_n)|.
 
-    The **bin** estimator is a lower bound on the true ECE for any binning, and a
-    lower bound on the **label-bin** estimator for a fixed binning.
-
-    .. rubric:: Cross-validated V-ECE
-
-    The cross-validated **V-ECE** variant [BBBJH26]_ estimates directions from
-    fold-specific training histograms. For fold :math:`m`, let :math:`\mathcal{F}_m`
-    denote its held-out samples, and let :math:`\bar{y}_{i,-m}` and
-    :math:`\bar{s}_{i,-m}` be the training-complement label and score means in bin
-    :math:`B_i` of that fold's histogram.
-
-    The **label-bin** V-ECE compares each held-out score with its training-bin label
-    mean:
+    For bin granularity, let :math:`B_{i,-m}` denote the fitted histogram bins:
 
     .. math::
-        \text{V-ECE}_{\text{lb}} = \max\left(0, \frac{1}{N}
-        \sum_m \sum_{n \in \mathcal{F}_m}
-        \sum_{i=1}^{I_{-m}} \mathbb{1}_{s_n \in B_i}
-        \operatorname{sign}(s_n-\bar{y}_{i,-m})(s_n-y_n)\right).
+        \frac{1}{M}\sum_{m=1}^M\frac{1}{|\mathcal{F}_m|}
+        \sum_i\left|\sum_{\substack{n\in\mathcal{F}_m\\s_n\in B_{i,-m}}}
+        (s_n-g_{-m}(s_n))\right|.
 
-    The **bin** V-ECE applies the direction from the training-bin mean score and
-    label to every held-out sample in the bin:
+    .. rubric:: Cross-fitted V-ECE
+
+    V-ECE [BBBJH26]_ estimates directions on each training fold and applies
+    them to the signed residuals :math:`s_n-y_n` on its held-out fold. At sample
+    granularity the direction is
+    :math:`\operatorname{sign}(s_n-g_{-m}(s_n))`. At bin granularity it is the
+    sign of the difference between the training-bin mean score and mean label.
+    For an empty training bin the direction is zero. The estimator is
 
     .. math::
-        \text{V-ECE}_{\text{bin}} = \max\left(0, \frac{1}{N}
-        \sum_m \sum_{n \in \mathcal{F}_m}
-        \sum_{i=1}^{I_{-m}} \mathbb{1}_{s_n \in B_i}
-        \operatorname{sign}(\bar{s}_{i,-m}-\bar{y}_{i,-m})(s_n-y_n)\right).
+        \max\left(0,\frac{1}{N}\sum_m\sum_{n\in\mathcal{F}_m}
+        d_{mn}(s_n-y_n)\right),
 
-    The direction is zero for an empty training bin.
+    where :math:`N` is the total sample count and :math:`d_{mn}` is the
+    direction for sample :math:`n` in fold :math:`m`. V-ECE requires at least
+    two folds.
 
-    Cross-fitting makes the signed projection unbiased before zero clipping
-    [BBBJH26]_. Evaluating both directions and residuals on the full sample
-    without fold splitting recovers the in-sample estimators.
+    Beta calibration fits
+    :math:`g(p)=\operatorname{sigmoid}(a\log(p)-b\log(1-p)+c)` by minimizing
+    summed binary log loss plus :math:`(a^2+b^2)/2`. Scores are clipped to
+    :math:`[10^{-15},1-10^{-15}]` for fitting and prediction; the original
+    scores are used to compute the error.
 
-    .. rubric:: Default parameters
+    Equal-width plug-in histograms interpolate probabilities at empty-bin
+    centers from the nearest nonempty bins. Scores outside fitted histogram
+    endpoints use the nearest end bin. For plug-in estimation, a single-class
+    fitting fold predicts its class probability everywhere.
 
-    The default configuration is **V-ECE** with **label-bin** error estimation and
-    **khiops** binning:
+    Cross-fitting does not correct leakage from training the original
+    classifier on the evaluated labels. The V-ECE signed projection is
+    unbiased for its fitted direction under the required independence
+    assumptions before clipping at zero; clipping can introduce bias. Both
+    estimators depend on the selected calibrator.
 
-    - **V-ECE** has an unbiased signed estimate before zero clipping and is more
-      accurate when CE is small, where in-sample estimators perform poorly. The
-      trade-off is lower accuracy overall and greater computational cost.
-    - **label-bin** is exact when the conditional probability
-      :math:`\mathbb{P}\left[ Y = 1 | S = s\right]` is piecewise constant in
-      :math:`s`. The **bin** method is systematically biased in this case.
-    - **khiops** binning produces a conditional-probability estimate that
-      converges to the ground truth as the sample size grows.
+    Examples
+    --------
+    Standard in-sample ECE with 15 equal-width bins:
+
+    >>> calibration_error([0.1, 0.9], [0, 1], calibrator="eq-width",
+    ...                   estimator="plugin", granularity="bin", n_splits=1,
+    ...                   max_bins=15)  # doctest: +ELLIPSIS
+    0.1...
     """
-    # Validate estimation methods before computing histogram statistics
-    if correction not in ("none", "v-ece"):
-        raise ValueError(f"'correction' must be 'none' or 'v-ece'. Got {correction!r}.")
-    if correction == "v-ece":
-        if isinstance(n_splits, (bool, np.bool_)) or not isinstance(
-            n_splits, (int, np.integer)
-        ):
-            raise ValueError("'n_splits' must be an integer of at least 2.")
-        if n_splits < 2:
-            raise ValueError(f"'n_splits' must be at least 2. It is {n_splits}.")
-        if isinstance(random_state, (bool, np.bool_)):
-            raise TypeError("'random_state' must not be a boolean.")
-    max_bins = _validate_max_bins(max_bins)
-    if method not in ("label-bin", "bin"):
-        raise ValueError(f"'method' must be 'label-bin' or 'bin'. Got {method!r}.")
+    methods = ("khiops-linear", "khiops", "eq-freq", "eq-width")
+    if not isinstance(calibrator, str) or calibrator not in methods:
+        raise ValueError(f"'calibrator' must be one of {methods}. Got {calibrator!r}.")
+    if estimator not in ("plugin", "v-ece"):
+        raise ValueError("'estimator' must be 'plugin' or 'v-ece'.")
+    if granularity not in ("sample", "bin"):
+        raise ValueError("'granularity' must be 'sample' or 'bin'.")
+    if granularity == "bin" and calibrator == "khiops-linear":
+        raise ValueError("'granularity' must be 'sample' for linear calibration.")
     if multi_class_method not in ("top-label", "classwise"):
         raise ValueError(
             "'multi_class_method' must be 'top-label' or 'classwise'. "
             f"Got {multi_class_method!r}."
         )
+    max_bins = _validate_max_bins(max_bins)
+    if max_bins and calibrator == "khiops-linear":
+        raise ValueError(f"'max_bins' must be zero with calibrator={calibrator!r}.")
+    if isinstance(n_splits, (bool, np.bool_)) or not isinstance(
+        n_splits, (int, np.integer)
+    ):
+        raise ValueError("'n_splits' must be an integer of at least 1.")
+    if n_splits < 1:
+        raise ValueError(f"'n_splits' must be at least 1. It is {n_splits}.")
+    if estimator == "v-ece" and n_splits == 1:
+        raise ValueError("'n_splits' must be at least 2 for V-ECE.")
+    if isinstance(random_state, (bool, np.bool_)):
+        raise TypeError("'random_state' must not be a boolean.")
 
-    # Normalize labels while preserving binary and multiclass score matrices
+    # Normalize and validate inputs before constructing the shared folds
     y = _as_1d_array(y, "y")
     _check_no_missing_values(y, "y")
     y_scores = _as_score_array(y_scores, "y_scores")
@@ -1064,95 +1453,175 @@ def calibration_error(
         )
     check_consistent_length(y_scores, y)
     _check_no_infinite_values(y_scores, "y_scores")
-    if correction == "v-ece" and (np.any(y_scores < 0) or np.any(y_scores > 1)):
-        raise ValueError("'y_scores' must contain values in [0, 1] with V-ECE.")
-    if correction == "v-ece" and n_splits > len(y):
+    if np.any(y_scores < 0) or np.any(y_scores > 1):
+        raise ValueError("'y_scores' must contain values in [0, 1].")
+    if n_splits > len(y):
         raise ValueError(
             f"'n_splits' must not exceed the number of samples ({len(y)})."
         )
-
-    # Binary ECE uses the positive-class column when two columns are supplied
-    if y_scores.ndim == 1 or y_scores.shape[1] <= 2:
-        binary_scores = y_scores if y_scores.ndim == 1 else y_scores[:, -1]
-        if len(np.unique(y)) != 2:
-            raise ValueError(
-                "Binary ECE requires exactly two distinct target labels in 'y'."
-            )
-        binary_y = LabelEncoder().fit_transform(y)
-        if correction == "v-ece":
-            return _binary_v_ece(
-                binary_scores,
-                binary_y,
-                method=method,
-                histogram_method=histogram_method,
-                max_bins=max_bins,
-                n_splits=n_splits,
-                random_state=random_state,
-            )
-        return _binary_ece(
-            binary_scores,
-            binary_y,
-            method=method,
-            histogram_method=histogram_method,
-            max_bins=max_bins,
-        )
-    # 2-D array with > 2 columns: Multi-class ECE
+    y_scores = np.asarray(y_scores, dtype=float)
+    if n_splits == 1:
+        indexes = np.arange(len(y))
+        folds = [(indexes, indexes)]
     else:
-        if correction == "v-ece" and multi_class_method == "classwise":
-            raise ValueError("'multi_class_method' must be 'top-label' with V-ECE.")
-        le = LabelEncoder().fit(y)
-        if len(le.classes_) != y_scores.shape[1]:
+        folds = list(
+            KFold(n_splits=n_splits, shuffle=True, random_state=random_state).split(y)
+        )
+
+    # Reduce binary, top-label, or one-vs-rest inputs to binary problems
+    encoder = LabelEncoder().fit(y)
+    if y_scores.ndim == 1 or y_scores.shape[1] <= 2:
+        if len(encoder.classes_) != 2:
             raise ValueError(
-                "Number of distinct labels in 'y' must match the number of "
-                "columns in multiclass 'y_scores': "
-                f"{len(le.classes_)} != {y_scores.shape[1]}."
+                "Binary CE requires exactly two distinct target labels in 'y'."
             )
-        if multi_class_method == "top-label":
-            prediction_indexes = np.argmax(y_scores, axis=1)
-            y_preds = (y == le.classes_[prediction_indexes]).astype(int)
-            y_pred_scores = y_scores[np.arange(len(y)), prediction_indexes]
-            if len(np.unique(y_preds)) != 2:
-                raise ValueError(
-                    "Top-label ECE requires both correct and incorrect predictions."
-                )
-            if correction == "v-ece":
-                return _binary_v_ece(
-                    y_pred_scores,
-                    y_preds,
-                    method=method,
-                    histogram_method=histogram_method,
-                    max_bins=max_bins,
-                    n_splits=n_splits,
-                    random_state=random_state,
-                )
-            return _binary_ece(
-                y_pred_scores,
-                y_preds,
-                method=method,
-                histogram_method=histogram_method,
-                max_bins=max_bins,
+        scores = y_scores if y_scores.ndim == 1 else y_scores[:, -1]
+        return _cross_fitted_ce(
+            scores,
+            encoder.transform(y),
+            folds,
+            calibrator,
+            max_bins,
+            estimator,
+            granularity,
+        )
+    if len(encoder.classes_) != y_scores.shape[1]:
+        raise ValueError(
+            "Number of distinct labels in 'y' must match the number of "
+            f"columns in multiclass 'y_scores': {len(encoder.classes_)} "
+            f"!= {y_scores.shape[1]}."
+        )
+    if multi_class_method == "top-label":
+        indexes = np.argmax(y_scores, axis=1)
+        correct = (y == encoder.classes_[indexes]).astype(int)
+        if np.unique(correct).size != 2:
+            raise ValueError(
+                "Top-label CE requires both correct and incorrect predictions."
             )
+        return _cross_fitted_ce(
+            y_scores[np.arange(len(y)), indexes],
+            correct,
+            folds,
+            calibrator,
+            max_bins,
+            estimator,
+            granularity,
+        )
+    encoded_y = encoder.transform(y)
+    errors = [
+        _cross_fitted_ce(
+            y_scores[:, k],
+            (encoded_y == k).astype(int),
+            folds,
+            calibrator,
+            max_bins,
+            estimator,
+            granularity,
+        )
+        for k in range(y_scores.shape[1])
+    ]
+    prevalences = np.bincount(encoded_y, minlength=y_scores.shape[1]) / len(y)
+    return float(np.dot(errors, prevalences))
+
+
+def _cross_fitted_ce(
+    scores, y, folds, method, max_bins, estimator="plugin", granularity="sample"
+):
+    """Estimate a binary calibration error on shared fitting and evaluation folds."""
+    fold_errors = []
+    signed_projection = 0.0
+    for train, held_out in folds:
+        train_scores, train_y = scores[train], y[train]
+        eval_scores = scores[held_out]
+        if estimator == "v-ece" and method in ("khiops", "eq-freq", "eq-width"):
+            directions = _bin_directions(
+                train_scores,
+                train_y,
+                eval_scores,
+                granularity,
+                method,
+                max_bins,
+            )
+            signed_projection += np.dot(directions, eval_scores - y[held_out])
+            continue
+
+        single_class = np.unique(train_y).size == 1
+        histogram = None
+        if single_class and granularity == "bin":
+            if method == "khiops":
+                histogram = Histogram.from_data_and_breakpoints(
+                    train_scores, breakpoints=[0.0, 1.0], y=train_y
+                )
+            else:
+                histogram = Histogram.from_data(
+                    train_scores, y=train_y, method=method, max_bins=max_bins
+                )
+        if single_class:
+            calibrated = np.full(len(held_out), train_y[0], dtype=float)
         else:
-            assert multi_class_method == "classwise"
-            y_binarized = label_binarize(y, classes=le.classes_)
-            class_eces = []
-            for k in range(y_scores.shape[1]):
-                if len(np.unique(y_binarized[:, k])) != 2:
-                    raise ValueError(
-                        "Classwise ECE requires both positive and negative examples "
-                        f"for class {le.classes_[k]!r}."
-                    )
-                class_eces.append(
-                    _binary_ece(
-                        y_scores[:, k],
-                        y_binarized[:, k],
-                        method=method,
-                        histogram_method=histogram_method,
-                        max_bins=max_bins,
-                    )
+            histogram_method = "khiops" if method == "khiops-linear" else method
+            histogram = Histogram.from_data(
+                train_scores, y=train_y, method=histogram_method, max_bins=max_bins
+            )
+            calibration_method = (
+                "khiops-linear" if method == "khiops-linear" else "khiops"
+            )
+            if method == "eq-width":
+                bin_indexes = histogram.vfind(eval_scores)
+                nonempty = np.asarray(histogram.freqs) > 0
+                empty_samples = ~nonempty[bin_indexes]
+                calibrated = np.empty(len(eval_scores))
+                calibrated[~empty_samples] = calibrate_binary(
+                    eval_scores[~empty_samples],
+                    histogram,
+                    only_positive=True,
+                    method=calibration_method,
                 )
-            class_probas = np.unique(y, return_counts=True)[1] / len(y)
-            return float(np.dot(class_eces, class_probas))
+                if np.any(empty_samples):
+                    edges = np.asarray(histogram.breakpoints, dtype=float)
+                    empty_bins = bin_indexes[empty_samples]
+                    occupied = np.flatnonzero(nonempty)
+                    positions = np.searchsorted(occupied, empty_bins)
+                    left = occupied[np.maximum(positions - 1, 0)]
+                    right = occupied[np.minimum(positions, len(occupied) - 1)]
+                    # Edge differences avoid rounded duplicate centers.
+                    distance = (edges[empty_bins] - edges[left]) + (
+                        edges[empty_bins + 1] - edges[left + 1]
+                    )
+                    span = (edges[right] - edges[left]) + (
+                        edges[right + 1] - edges[left + 1]
+                    )
+                    weights = np.divide(
+                        distance, span, out=np.zeros_like(distance), where=span > 0
+                    )
+                    probabilities = np.asarray(histogram.target_probas)[:, 1]
+                    calibrated[empty_samples] = probabilities[left] + weights * (
+                        probabilities[right] - probabilities[left]
+                    )
+            else:
+                calibrated = calibrate_binary(
+                    eval_scores,
+                    histogram,
+                    only_positive=True,
+                    method=calibration_method,
+                )
+        if estimator == "v-ece":
+            signed_projection += np.dot(
+                np.sign(eval_scores - calibrated), eval_scores - y[held_out]
+            )
+        elif granularity == "sample":
+            fold_errors.append(np.mean(np.abs(calibrated - eval_scores)))
+        else:
+            bin_indexes = histogram.vfind(eval_scores)
+            differences = np.bincount(
+                bin_indexes,
+                weights=eval_scores - calibrated,
+                minlength=histogram.n_bins,
+            )
+            fold_errors.append(np.sum(np.abs(differences)) / len(held_out))
+    if estimator == "v-ece":
+        return max(0.0, float(signed_projection / len(y)))
+    return float(np.mean(fold_errors))
 
 
 def _safe_divide(numerator, denominator):
@@ -1167,15 +1636,11 @@ def _bin_directions(
     fit_scores,
     fit_y,
     eval_scores,
-    method: str,
+    granularity: str,
     histogram_method: str,
     max_bins: int,
 ):
-    """Computes bin directions for `eval_scores` from bins fitted on the fit data.
-
-    Returns the directions (zero in bins empty in the fit data) and the fit label
-    mean of each evaluated score's bin.
-    """
+    """Compute directions from fitting-bin statistics, using zero for empty bins."""
     # Fit bins on the fit data (Khiops yields one bin for a single-class target)
     if histogram_method == "khiops" and np.unique(fit_y).size == 1:
         histogram = Histogram.from_data_and_breakpoints(
@@ -1197,67 +1662,12 @@ def _bin_directions(
     label_means = _safe_divide(label_sums, counts)[eval_bins]
 
     # Compare the label mean with the score (label-bin) or mean score (bin)
-    if method == "label-bin":
+    if granularity == "sample":
         reference = eval_scores
     else:
         score_sums = np.bincount(fit_bins, weights=fit_scores, minlength=n_bins)
         reference = _safe_divide(score_sums, counts)[eval_bins]
-    directions = np.where(counts[eval_bins] > 0, np.sign(reference - label_means), 0)
-
-    return directions, label_means
-
-
-def _binary_v_ece(
-    y_scores,
-    y,
-    method: str,
-    histogram_method: str,
-    max_bins: int,
-    n_splits: int,
-    random_state,
-):
-    """Estimates binary V-ECE from cross-fitted histogram directions."""
-    y_scores = np.asarray(y_scores, dtype=float)
-    y = np.asarray(y, dtype=np.int8)
-    splitter = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    signed_projection = 0.0
-
-    # Project held-out residuals on directions learned from the training complement
-    for train_indexes, eval_indexes in splitter.split(y_scores):
-        eval_scores = y_scores[eval_indexes]
-        directions, _ = _bin_directions(
-            y_scores[train_indexes],
-            y[train_indexes],
-            eval_scores,
-            method,
-            histogram_method,
-            max_bins,
-        )
-        signed_projection += np.dot(directions, eval_scores - y[eval_indexes])
-
-    return max(0.0, float(signed_projection / len(y)))
-
-
-def _binary_ece(
-    y_scores,
-    y,
-    method: str = "label-bin",
-    histogram_method: str = "khiops",
-    max_bins: int = 0,
-):
-    """Estimates binary ECE with labels encoded as 0 and 1.
-
-    See `calibration_error` for details.
-    """
-    y_scores = np.asarray(_as_1d_array(y_scores, "y_scores"), dtype=float)
-    y = np.asarray(_as_1d_array(y, "y"), dtype=np.int8)
-    assert len(np.unique(y)) == 2
-
-    # In-sample, the direction-weighted gap to the bin label mean is the L1 ECE
-    directions, label_means = _bin_directions(
-        y_scores, y, y_scores, method, histogram_method, max_bins
-    )
-    return float(np.dot(directions, y_scores - label_means) / len(y))
+    return np.where(counts[eval_bins] > 0, np.sign(reference - label_means), 0)
 
 
 class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
@@ -1266,8 +1676,10 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     Calibrates classifier probabilities or decision scores using Khiops
     regularized histograms (MODL).
 
-    For binary classifiers, fits a Khiops histogram on the positive-class scores
-    and maps each score to the positive-class probability of its bin.
+    For binary classifiers, fits a Khiops histogram on the positive-class scores.
+    By default, calibrated probabilities interpolate linearly between the bin
+    positive-class probabilities (see `calibrate_binary`); with
+    ``method="khiops"``, each score maps to the probability of its bin.
 
     For multiclass classifiers, fits a one-vs-rest Khiops histogram per class,
     applies binary calibration to each class score, and normalizes the resulting
@@ -1291,6 +1703,15 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
     random_state : int, RandomState instance or None, default=None
         Random seed passed to `~sklearn.model_selection.train_test_split`. Used
         only when :paramref:`estimator` is ``None`` or unfitted.
+    method : {"khiops-linear", "khiops"}, default="khiops-linear"
+        Calibration method:
+
+        - "khiops-linear": Piecewise-linear interpolation of the histogram bin
+          probabilities, as described in `calibrate_binary`.
+        - "khiops": Histogram bin probabilities (staircase calibration).
+    force_edges : bool, default=True
+        *"khiops-linear" only*: If ``True``, pins the calibrated probabilities to
+        0 at score 0 and to 1 at score 1. Requires scores in [0, 1].
 
     Attributes
     ----------
@@ -1301,17 +1722,30 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         For binary classification, a single-element list with the positive-class
         `Histogram`. For multiclass classification, a list of ``n_classes``
         one-vs-rest `Histogram` instances.
+    curves_ : list of tuple or None
+        For "khiops-linear", the ``(node_scores, node_probas)`` arrays of the
+        positive-class calibration curve of each histogram in ``histograms_``;
+        ``None`` for "khiops".
     classes_ : ndarray of shape (n_classes,)
         Class labels in the column order returned by `predict_proba`. For binary
         classification, the second class is positive and its probability is in
         column 1.
     """
 
-    def __init__(self, estimator=None, train_size=0.75, random_state=None):
+    def __init__(
+        self,
+        estimator=None,
+        train_size=0.75,
+        random_state=None,
+        method="khiops-linear",
+        force_edges=True,
+    ):
         """See class docstring."""
         self.estimator = estimator
         self.train_size = train_size
         self.random_state = random_state
+        self.method = method
+        self.force_edges = force_edges
 
     def fit(self, X, y):  # noqa: N803
         """Fits the calibrated model.
@@ -1333,10 +1767,13 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         ------
         ValueError
             If inputs violate the :ref:`input-requirements`, calibration labels
-            do not match the estimator's classes, or multiclass decision scores
-            use an unsupported layout.
+            do not match the estimator's classes, multiclass decision scores
+            use an unsupported layout, ``method`` is unsupported, or the
+            "khiops-linear" constraints are unsatisfiable.
         TypeError
-            ``random_state`` is a boolean.
+            ``random_state`` is a boolean or ``force_edges`` is not a boolean.
+        RuntimeError
+            If the "khiops-linear" optimizer fails.
 
         Notes
         -----
@@ -1358,6 +1795,9 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         _check_classifier_features(X)
         if isinstance(self.random_state, (bool, np.bool_)):
             raise TypeError("'random_state' must not be a boolean.")
+        if not isinstance(self.force_edges, (bool, np.bool_)):
+            raise TypeError("'force_edges' must be a boolean.")
+        _check_calibration_method(self.method)
         for name, values in (
             ("y", y),
             ("train_size", self.train_size),
@@ -1375,7 +1815,14 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
             x_train, x_calib, y_train, y_calib = train_test_split(
                 X, y, train_size=self.train_size, random_state=self.random_state
             )
-            fitted_estimator.fit(x_train, y_train)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Sample datasets location does not exist \(",
+                    category=UserWarning,
+                    module=r"khiops\.core\.internals\.runner",
+                )
+                fitted_estimator.fit(x_train, y_train)
         else:
             fitted_estimator = deepcopy(estimator)
             x_calib, y_calib = X, y
@@ -1407,9 +1854,18 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
                 for k in range(n_classes)
             ]
 
+        # Fit the linear calibration curves
+        curves = None
+        if self.method == "khiops-linear":
+            curves = [
+                _fit_linear_curve(histogram, self.force_edges)
+                for histogram in histograms
+            ]
+
         # Publish matching estimator and calibration state only after success
         self.fitted_estimator_ = fitted_estimator
         self.histograms_ = histograms
+        self.curves_ = curves
         return self
 
     @property
@@ -1474,22 +1930,31 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         summing to one, which are used for the affected samples.
         """
         # Check that is fitted
-        check_is_fitted(self, ["fitted_estimator_", "histograms_"])
+        check_is_fitted(self, ["fitted_estimator_", "histograms_", "curves_"])
         _check_classifier_features(X)
 
         # Estimate the uncalibrated scores
         scores = _get_classifier_scores(self.fitted_estimator_, X)
+        curves = self.curves_ or [None] * len(self.histograms_)
 
         # Binary classification
         if len(self.histograms_) == 1:
-            calibrated_probas = calibrate_binary(scores, self.histograms_[0])
+            y_scores = _as_1d_array(_as_score_array(scores, "y_scores"), "y_scores")
+            calibrated_probas = _map_binary_scores(
+                y_scores, self.histograms_[0], curves[0]
+            )
         # Multiclass classification: One-vs-Rest
         else:
             calibrated_probas = np.empty(scores.shape)
-            for k, histogram in enumerate(self.histograms_):
-                calibrated_probas[:, k] = calibrate_binary(
-                    scores[:, k], histogram, only_positive=True
+            for k, (histogram, curve) in enumerate(
+                zip(self.histograms_, curves, strict=True)
+            ):
+                y_scores = _as_1d_array(
+                    _as_score_array(scores[:, k], "y_scores"), "y_scores"
                 )
+                calibrated_probas[:, k] = _map_binary_scores(
+                    y_scores, histogram, curve
+                )[:, 1]
 
             # Detect zero-sum calibration
             normalization_factors = calibrated_probas.sum(axis=1)
@@ -1535,7 +2000,13 @@ class KhalibClassifier(ClassifierMixin, MetaEstimatorMixin, BaseEstimator):
         return calibrated_probas
 
 
-def calibrate_binary(y_scores, histogram: Histogram, only_positive: bool = False):
+def calibrate_binary(
+    y_scores,
+    histogram: Histogram,
+    only_positive: bool = False,
+    method: str = "khiops-linear",
+    force_edges: bool = True,
+):
     """Calibrates binary scores with a histogram.
 
     Calibrates binary classification scores directly without fitting a
@@ -1551,14 +2022,28 @@ def calibrate_binary(y_scores, histogram: Histogram, only_positive: bool = False
     only_positive : bool, default=False
         If ``True``, returns a 1-D array of positive-class probabilities;
         otherwise returns a 2-D array of probabilities for both classes.
+    method : {"khiops-linear", "khiops"}, default="khiops-linear"
+        Calibration method:
+
+        - "khiops-linear": Piecewise-linear calibration based on the
+          positive-class bin probabilities, as described below.
+        - "khiops": Maps each score to the positive-class probability of its
+          bin (staircase calibration).
+    force_edges : bool, default=True
+        *"khiops-linear" only*: If ``True``, also pins the calibrated
+        probability to 0 at score 0 and to 1 at score 1. Requires scores in
+        [0, 1]. If the constrained fit fails, calibration retries without
+        pinned edges.
 
     Raises
     ------
     ValueError
-        If scores violate the :ref:`input-requirements`, the histogram lacks
-        binary target statistics, or scores map to empty bins.
+        If ``method`` is unsupported, scores violate the :ref:`input-requirements`,
+        or the histogram lacks binary target statistics. For "khiops-linear",
+        also if the histogram lacks score statistics. For "khiops", including
+        fallback to "khiops", also if scores map to empty bins.
     TypeError
-        ``only_positive`` is not a boolean.
+        ``only_positive`` or ``force_edges`` is not a boolean.
 
     Notes
     -----
@@ -1567,27 +2052,70 @@ def calibrate_binary(y_scores, histogram: Histogram, only_positive: bool = False
     The histogram must have target frequencies for two classes. Empty score
     arrays are accepted. See :ref:`input-requirements` for common score rules.
 
+    .. rubric:: Linear calibration
+
+    The calibration curve is piecewise linear, with nodes at the mean score of
+    each nonempty bin and flat tails beyond the outer nodes. Node probabilities
+    minimize the squared deviation from the bin probabilities over the
+    histogram's scores, subject to [0, 1] bounds and a mean calibrated
+    probability equal to the histogram's positive rate. Histograms built with
+    `Histogram.from_data` or `Histogram.from_data_and_breakpoints` have the
+    required score statistics. Scores mapping to empty bins are interpolated.
+    The fit uses float64 arithmetic, so distinct integer scores closer than
+    float64 precision share a node.
+
+    With ``force_edges``, nodes at 0 and 1 are pinned to probabilities 0
+    and 1. If the fit is infeasible or the optimizer fails, it is retried
+    without pinned edges. If that fit fails, calibration falls back to the
+    staircase method. Each fallback emits a warning. Input errors are not
+    suppressed.
+
     .. rubric:: Bin lookup
 
-    Finite scores outside the histogram range map to the nearest end bin.
-    Scores mapping to empty bins are rejected.
+    With ``method="khiops"``, finite scores outside the histogram range map to the
+    nearest end bin. Scores mapping to empty bins are rejected.
     """
     # Check the inputs
-    if not isinstance(only_positive, (bool, np.bool_)):
-        raise TypeError("'only_positive' must be a boolean.")
+    for name, value in (
+        ("only_positive", only_positive),
+        ("force_edges", force_edges),
+    ):
+        if not isinstance(value, (bool, np.bool_)):
+            raise TypeError(f"'{name}' must be a boolean.")
+    _check_calibration_method(method)
     y_scores = _as_1d_array(_as_score_array(y_scores, "y_scores"), "y_scores")
     if not histogram.classes or not histogram.target_freqs:
         raise ValueError("'histogram' must have target statistics.")
     if (n_classes := len(histogram.classes)) != 2:
         raise ValueError(f"'histogram' must have only 2 classes (it has {n_classes})")
+    is_linear = method == "khiops-linear"
+    if is_linear and not len(histogram.score_means):
+        raise ValueError(
+            "'histogram' must have score statistics to linearize calibration; "
+            'build it with a factory method or use method="khiops".'
+        )
 
-    # Reject scores without calibration observations in their bins
-    y_scores_bin_indexes = _validate_nonempty_bin_scores(
-        histogram, y_scores, operation="calibrate"
-    )
+    # Fit the requested curve, relaxing the constraints if it cannot be solved
+    curve = None
+    if is_linear:
+        _check_no_infinite_values(y_scores, "y_scores")
+        for pinned in (True, False) if force_edges else (False,):
+            try:
+                curve = _fit_linear_curve(histogram, pinned)
+                break
+            except (
+                _LinearCalibrationInfeasibleError,
+                _LinearCalibrationOptimizationError,
+            ) as error:
+                fallback = "force_edges=False" if pinned else 'method="khiops"'
+                warnings.warn(
+                    f"{error} Falling back to {fallback}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
-    # Map each score to its bin target probabilities
-    calibrated_probas = np.asarray(histogram.target_probas)[y_scores_bin_indexes]
+    # Map each score to its class probabilities
+    calibrated_probas = _map_binary_scores(y_scores, histogram, curve)
     if only_positive:
         return calibrated_probas[:, 1]
     return calibrated_probas
@@ -1599,6 +2127,8 @@ def build_reliability_diagram(
     dirac_threshold=1.0e-06,
     log_plot_threshold=3.0,
     min_density_bar_width=2.5e-03,
+    method="khiops-linear",
+    force_edges=True,
 ):
     """Builds a reliability diagram with the score distribution below.
 
@@ -1624,6 +2154,13 @@ def build_reliability_diagram(
     min_density_bar_width : float, default=2.5e-03
         *Density plot only*: Plots bins narrower than ``min_density_bar_width``
         with width ``min_density_bar_width``.
+    method : {"khiops-linear", "khiops"}, default="khiops-linear"
+        Use the piecewise-linear calibration curve, or the histogram bin
+        probabilities (the previous staircase diagram). For all-Dirac
+        distributions, plot the selected calibration at the Dirac locations.
+    force_edges : bool, default=True
+        *Linear method only*: Pins the calibration curve to probabilities 0 and 1 at
+        scores 0 and 1. Otherwise the curve has flat tails outside its outer nodes.
 
     Returns
     -------
@@ -1639,9 +2176,11 @@ def build_reliability_diagram(
     ValueError
         If inputs violate the :ref:`input-requirements`, scores fall outside
         [0, 1], labels are not binary, sample counts differ, or plotting
-        thresholds are invalid.
+        thresholds or ``method`` are invalid.
     TypeError
-        A plotting threshold is not a real number.
+        A plotting threshold is not a real number or ``force_edges`` is not a boolean.
+    RuntimeError
+        If the linear calibration optimizer fails.
 
     Notes
     -----
@@ -1652,12 +2191,21 @@ def build_reliability_diagram(
     Plotting thresholds must be finite, positive real numbers, not booleans. See
     :ref:`input-requirements` for common score and label rules.
 
+    .. rubric:: Linear calibration
+
+    The linear curve is fitted as in `calibrate_binary` with
+    ``method="khiops-linear"`` and the given ``force_edges``. Without
+    ``force_edges``, it has flat tails outside its outer nodes.
+
     .. rubric:: Figure lifecycle
 
     The figure remains open on success and is closed if construction fails after
     creating the base plot.
     """
     # Check the input parameters
+    _check_calibration_method(method)
+    if not isinstance(force_edges, (bool, np.bool_)):
+        raise TypeError("'force_edges' must be a boolean.")
     for name, value in (
         ("dirac_threshold", dirac_threshold),
         ("log_plot_threshold", log_plot_threshold),
@@ -1709,12 +2257,18 @@ def build_reliability_diagram(
         fig.subplots_adjust(hspace=0)
         fig.suptitle("Reliability Diagram")
 
-        # Build an unsupervised histogram and identify Dirac masses
-        uhist_y_scores = Histogram.from_data(y_scores, use_finest=True)
+        # Staircase plots use the finest histogram; linear plots use the
+        # interpretable histogram for both Dirac detection and density bars.
+        uhist_y_scores = Histogram.from_data(y_scores, use_finest=method == "khiops")
         dirac_indexes = compute_dirac_indexes(uhist_y_scores, dirac_threshold)
 
         # Compute the supervised score histogram
         hist_y_scores = Histogram.from_data(y_scores, y)
+        curve = (
+            _fit_linear_curve(hist_y_scores, force_edges)
+            if method == "khiops-linear"
+            else None
+        )
 
         # Case where are only dirac masses
         n_nonzero_bins = sum(freq > 0 for freq in uhist_y_scores.freqs)
@@ -1734,8 +2288,11 @@ def build_reliability_diagram(
                 )
                 if is_dirac
             ]
-            indexes = hist_y_scores.vfind(dirac_locations)
-            target_probas = [hist_y_scores.target_probas[i][1] for i in indexes]
+            if curve is None:
+                indexes = hist_y_scores.vfind(dirac_locations)
+                target_probas = [hist_y_scores.target_probas[i][1] for i in indexes]
+            else:
+                target_probas = np.interp(dirac_locations, *curve)
             axs["reliability_diagram"].scatter(
                 dirac_locations, target_probas, color="tab:red", alpha=0.8
             )
@@ -1761,22 +2318,27 @@ def build_reliability_diagram(
         # Case where there are only proper densities or a mix of both
         else:
             # Plot the reliability diagram
-            x = []
-            for intv in hist_y_scores.bins:
-                x.extend(intv)
-            x[0] = 0
-            x[-1] = 1
-            y = []
-            for probas in hist_y_scores.target_probas:
-                y.extend((probas[1], probas[1]))
+            if curve is None:
+                x = []
+                for intv in hist_y_scores.bins:
+                    x.extend(intv)
+                x[0] = 0
+                x[-1] = 1
+                y = []
+                for probas in hist_y_scores.target_probas:
+                    y.extend((probas[1], probas[1]))
+            else:
+                x = np.unique(np.concatenate(([0.0], curve[0], [1.0])))
+                y = np.interp(x, *curve)
             axs["reliability_diagram"].plot(x, y)
             axs["reliability_diagram"].plot(x, x, linestyle="dotted", color="gray")
             axs["reliability_diagram"].fill_between(x, x, y, color="tab:red", alpha=0.2)
             axs["reliability_diagram"].set_ylabel("Positive Class Probability")
             axs["reliability_diagram"].grid(color="gainsboro")
 
-            # Recompute the density using the most interpretable histogram
-            uhist_y_scores = Histogram.from_data(y_scores)
+            # Use interpretable bins for the staircase density plot.
+            if method == "khiops":
+                uhist_y_scores = Histogram.from_data(y_scores, use_finest=False)
 
             # Plot the density
             populated_bins = [
